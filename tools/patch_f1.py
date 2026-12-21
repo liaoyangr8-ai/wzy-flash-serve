@@ -16,10 +16,18 @@ Bit-equality contract (the equivalence criterion is byte-identical token streams
     of global slog (same values).
 slog/sgate are still written (same layouts) so anything downstream is untouched.
 """
+import os
 import shutil
+from pathlib import Path
 
 K = "/home/liaoyang/wzy-flash-serve/src/wzy_kernels_v2.cuh"
 S = "/home/liaoyang/wzy-flash-serve/src/wzy_stage_v2.cuh"
+
+# Defense: verify hardcoded paths resolve within the project src tree
+_rr = os.path.realpath("/home/liaoyang/wzy-flash-serve/src/")
+for _p in (K, S):
+    _rp = os.path.realpath(_p)
+    assert _rp == _rr or _rp.startswith(_rr + os.sep), "path escapes src: %s" % _p
 
 k = open(K, encoding="utf-8", errors="surrogateescape", newline="").read()
 shutil.copy2(K, "/tmp/wzy_kernels_v2.cuh.bak-f1")
@@ -200,6 +208,6 @@ s = sub_once(
     "                launch_gemm_q8p(w.sh_down.p, w.sh_down.s, xq8, xs8, sshared.p, NE, NFF, T, stream);\n",
     "[stage] sgate gemm removed")
 
-open(K, "w", encoding="utf-8").write(k)
-open(S, "w", encoding="utf-8").write(s)
+Path(K).write_text(k, encoding="utf-8")
+Path(S).write_text(s, encoding="utf-8")
 print("F1 applied")

@@ -5,9 +5,16 @@ before the real decode shapes (T=2/3) could instantiate.
 
 Gate capture to T <= WZY_GRAPH_MAXW (default 4), which covers the decoded window widths.
 """
+import os
 import shutil
+from pathlib import Path
 
 STG = "/home/liaoyang/wzy-flash-serve/src/wzy_stage_v2.cuh"
+
+# Defense: verify hardcoded path resolves within the project src tree
+_rr = os.path.realpath("/home/liaoyang/wzy-flash-serve/src/")
+_rp = os.path.realpath(STG)
+assert _rp == _rr or _rp.startswith(_rr + os.sep), "path escapes src: %s" % STG
 
 s = open(STG, encoding="utf-8", errors="surrogateescape", newline="").read()
 shutil.copy2(STG, "/tmp/wzy_stage_v2.cuh.bak-graph5")
@@ -31,5 +38,5 @@ sub_once(
     "        const bool graph_shape = graph_on && use_cpu_pool && toks != nullptr && h_toks_g != nullptr\n"
     "                                 && T <= graph_maxw;\n",
     "maxw gate")
-open(STG, "w", encoding="utf-8").write(s)
+Path(STG).write_text(s, encoding="utf-8")
 print("graph maxw gate applied")

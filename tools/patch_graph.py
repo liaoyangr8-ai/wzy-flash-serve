@@ -23,10 +23,18 @@ Mechanics:
 Enabled only when WZY_GRAPH_STAGE0 is set. Stage0 only (stage1 enqueue already runs on its own core
 and is hidden under stage0 service).
 """
+import os
 import shutil
+from pathlib import Path
 
 STG = "/home/liaoyang/wzy-flash-serve/src/wzy_stage_v2.cuh"
 ENG = "/home/liaoyang/wzy-flash-serve/src/wzy_engine_v2.cu"
+
+# Defense: verify hardcoded paths resolve within the project src tree
+_rr = os.path.realpath("/home/liaoyang/wzy-flash-serve/src/")
+for _p in (STG, ENG):
+    _rp = os.path.realpath(_p)
+    assert _rp == _rr or _rp.startswith(_rr + os.sep), "path escapes src: %s" % _p
 
 
 def load(p):
@@ -129,7 +137,7 @@ s = sub_once(
     "        }\n"
     "    }\n",
     "capture close", "[stage] ")
-open(STG, "w", encoding="utf-8", errors="surrogateescape").write(s)
+Path(STG).write_text(s, encoding="utf-8", errors="surrogateescape")
 
 # ------------------------------------------------------------------ engine: pinned toks buffer per stage
 e = load(ENG)
@@ -139,5 +147,5 @@ e = sub_once(
     "    CHECK(cudaHostAlloc((void**) &s.h_toks_g, 64 * 4, cudaHostAllocMapped | cudaHostAllocPortable));\n"
     "    CHECK(cudaMalloc(&s.dpos, 4));",
     "pinned toks buffer", "[engine] ")
-open(ENG, "w", encoding="utf-8", errors="surrogateescape").write(e)
+Path(ENG).write_text(e, encoding="utf-8", errors="surrogateescape")
 print("WZY_GRAPH_STAGE0 v2 applied")

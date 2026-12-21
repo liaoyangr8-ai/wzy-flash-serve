@@ -15,10 +15,18 @@ phase, so it computes the same dot product for free -- one launch per layer remo
 The cold-branch sgate launch and the dense-branch one are both removed; every consumer of sgate
 (moe_combine_shared_multi) reads the same buffer.
 """
+import os
 import shutil
+from pathlib import Path
 
 K = "/home/liaoyang/wzy-flash-serve/src/wzy_kernels_v2.cuh"
 S = "/home/liaoyang/wzy-flash-serve/src/wzy_stage_v2.cuh"
+
+# Defense: verify hardcoded paths resolve within the project src tree
+_rr = os.path.realpath("/home/liaoyang/wzy-flash-serve/src/")
+for _p in (K, S):
+    _rp = os.path.realpath(_p)
+    assert _rp == _rr or _rp.startswith(_rr + os.sep), "path escapes src: %s" % _p
 
 k = open(K, encoding="utf-8", errors="surrogateescape", newline="").read()
 shutil.copy2(K, "/tmp/wzy_kernels_v2.cuh.bak-f1b")
@@ -102,6 +110,6 @@ s = sub_once(
     "                // F1b: sgate computed inside router_top10_fast_multi (warp 1)\n",
     "[stage] cold-branch sgate launch removed")
 
-open(K, "w", encoding="utf-8").write(k)
-open(S, "w", encoding="utf-8").write(s)
+Path(K).write_text(k, encoding="utf-8")
+Path(S).write_text(s, encoding="utf-8")
 print("F1b applied")

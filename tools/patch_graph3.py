@@ -8,9 +8,16 @@ Diagnosis for the instantiate OOM (806 nodes should need ~KBs-MB, not >64 MiB): 
 free VRAM beside the failure so the next run tells us whether the request is huge or the heap is
 fragmented.
 """
+import os
 import shutil
+from pathlib import Path
 
 STG = "/home/liaoyang/wzy-flash-serve/src/wzy_stage_v2.cuh"
+
+# Defense: verify hardcoded path resolves within the project src tree
+_rr = os.path.realpath("/home/liaoyang/wzy-flash-serve/src/")
+_rp = os.path.realpath(STG)
+assert _rp == _rr or _rp.startswith(_rr + os.sep), "path escapes src: %s" % STG
 
 s = open(STG, encoding="utf-8", errors="surrogateescape", newline="").read()
 shutil.copy2(STG, "/tmp/wzy_stage_v2.cuh.bak-graph4")
@@ -62,5 +69,5 @@ sub_once(
     "                std::fprintf(stderr, \"[GRAPH] shape=%llx nodes=%zu instantiate FAILED (%s) free=%.1f MiB -- enqueue fallback%c\",\n"
     "                             (unsigned long long) gk, nn, cudaGetErrorString(ie), (double) fr / 1048576.0, (char) 10);\n",
     "free-mem print")
-open(STG, "w", encoding="utf-8").write(s)
+Path(STG).write_text(s, encoding="utf-8")
 print("graph retry fix + diag applied")

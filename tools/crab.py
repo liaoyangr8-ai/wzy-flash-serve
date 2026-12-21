@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 
 ROOT = "/home/liaoyang/wzy-flash-serve"
 sys.path.insert(0, os.path.join(ROOT, "serve"))
@@ -74,7 +75,11 @@ def main():
         done.get("vram_hit")))
     print("  %s" % prof)
     if a.save:
-        json.dump(out, open(a.save, "w"), indent=1)
+        # Defense: reject path traversal in --save argument
+        _save_norm = os.path.normpath(a.save)
+        if ".." in _save_norm.replace("\\", "/").split("/"):
+            raise SystemExit("--save: path traversal not allowed")
+        Path(_save_norm).write_text(json.dumps(out, indent=1))
         print("  saved %s" % a.save)
 
 

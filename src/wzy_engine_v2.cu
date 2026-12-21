@@ -6,6 +6,7 @@
 #include "wzy_mtp.cuh"
 #include "wzy_prefill_tc.cuh"
 #include "wzy_suffix.cuh"
+#include "model_profile.cuh"
 #include <csignal>
 #include <cstring>
 #include <fstream>
@@ -14,7 +15,7 @@
 static volatile sig_atomic_t g_cancel_req = 0;
 static void on_sigusr1_cancel(int) { g_cancel_req = 1; }
 
-static bool is_qsa_layer(int l) { return (l % 4) == 3; }
+// is_qsa_layer -> active_profile().layers.is_qsa(l)  (model_profile.cuh)
 
 struct GenCfg {
     int max_new = 512;
@@ -323,15 +324,15 @@ static void init_stage_weights_and_state(StageGpu& s, int dev, int lb, int le, i
     cublasSetStream(s.cublas, s.stream);
     cublasSetMathMode(s.cublas, CUBLAS_DEFAULT_MATH);
 
-    s.L.resize(48);
-    s.conv.resize(48);
-    s.ssm.resize(48);
+    s.L.resize(active_profile().layers.n_layers);
+    s.conv.resize(active_profile().layers.n_layers);
+    s.ssm.resize(active_profile().layers.n_layers);
     s.n_qsa = 0;
     s.n_gdn = 0;
 
     for (int l = lb; l < le; ++l) {
         LayerW& w = s.L[l];
-        w.qsa = is_qsa_layer(l);
+        w.qsa = active_profile().layers.is_qsa(l);
         if (w.qsa) w.qsa_local = s.n_qsa++;
         else w.gdn_local = s.n_gdn++;
 

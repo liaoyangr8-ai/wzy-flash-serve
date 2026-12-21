@@ -15,6 +15,7 @@ import re
 import subprocess
 import sys
 import threading
+from pathlib import Path
 
 ROOT = "/home/liaoyang/wzy-flash-serve"
 sys.path.insert(0, os.path.join(ROOT, "serve"))
@@ -149,7 +150,7 @@ def main():
             print("      vs run0: %s (first tok diff @%d)" % (
                 "IDENTICAL" if d == -1 else "DIFFERENT", d), flush=True)
     if a.save:
-        json.dump(out[0], open(a.save, "w"), indent=1)
+        Path(a.save).write_text(json.dumps(out[0], indent=1))
         print("saved %s" % a.save)
     return 0
 

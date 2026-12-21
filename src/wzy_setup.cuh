@@ -1,13 +1,14 @@
 #pragma once
 // wzy_setup.cuh -- shared setup/sampling/JSON helpers, extracted verbatim from wzy_engine_v2.cu
 #include "wzy_stage_v2.cuh"
+#include "model_profile.cuh"
 #include <cmath>
 #include <csignal>
 #include <cstring>
 #include <fstream>
 #include <algorithm>
 
-static bool is_qsa_layer(int l) { return (l % 4) == 3; }
+// is_qsa_layer -> active_profile().layers.is_qsa(l)  (model_profile.cuh)
 
 struct GenCfg {
     int max_new = 512;
@@ -316,15 +317,15 @@ static void init_stage_weights_and_state(StageGpu& s, int dev, int lb, int le, i
     cublasSetStream(s.cublas, s.stream);
     cublasSetMathMode(s.cublas, CUBLAS_DEFAULT_MATH);
 
-    s.L.resize(48);
-    s.conv.resize(48);
-    s.ssm.resize(48);
+    s.L.resize(active_profile().layers.n_layers);
+    s.conv.resize(active_profile().layers.n_layers);
+    s.ssm.resize(active_profile().layers.n_layers);
     s.n_qsa = 0;
     s.n_gdn = 0;
 
     for (int l = lb; l < le; ++l) {
         LayerW& w = s.L[l];
-        w.qsa = is_qsa_layer(l);
+        w.qsa = active_profile().layers.is_qsa(l);
         if (w.qsa) w.qsa_local = s.n_qsa++;
         else w.gdn_local = s.n_gdn++;
 
@@ -513,6 +514,18 @@ static void init_stage_weights_and_state(StageGpu& s, int dev, int lb, int le, i
         CHECK(cudaHostAlloc(&s.h_top16_id, MAX_W * 16 * sizeof(int), cudaHostAllocMapped | cudaHostAllocPortable));
         CHECK(cudaHostGetDevicePointer(&s.d_top16_id, s.h_top16_id, 0));
     }
+
+    // Width-invariance probe buffer (WZY_DBG_TOPS) -- allocated for EVERY stage, mapped so the host
+    // can read it after that stage's stream sync without an extra blocking copy.
+    CHECK(cudaHostAlloc(&s.h_dbg_sel, (size_t) s.DBG_SEL_SLOTS * s.DBG_SEL_STRIDE * sizeof(unsigned int),
+                        cudaHostAllocMapped | cudaHostAllocPortable));
+    CHECK(cudaHostGetDevicePointer((void**) &s.d_dbg_sel, s.h_dbg_sel, 0));
+    std::memset(s.h_dbg_sel, 0, (size_t) s.DBG_SEL_SLOTS * s.DBG_SEL_STRIDE * sizeof(unsigned int));
+
+    // Stage A: per-stage handshake epoch (device memory; bumped in-stream at each window end).
+    CHECK(cudaMalloc((void**) &s.d_epoch, 4));
+    CHECK(cudaMemset(s.d_epoch, 0, 4));
+    CHECK(cudaHostAlloc((void**) &s.h_toks_g, 64 * 4, cudaHostAllocMapped | cudaHostAllocPortable));
 
     CHECK(cudaMalloc(&s.dpos, 4));
     CHECK(cudaMalloc(&s.dmisses, 4));

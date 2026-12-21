@@ -14,6 +14,7 @@ import time
 import urllib.parse
 import hashlib
 import uuid
+from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -260,8 +261,7 @@ class EngineSupervisor:
 
     def save_config(self):
         try:
-            with open(self.config_path, "w", encoding="utf-8") as f:
-                json.dump(self.cfg, f, indent=2, ensure_ascii=False)
+            Path(self.config_path).write_text(json.dumps(self.cfg, indent=2, ensure_ascii=False), encoding="utf-8")
         except Exception as e:
             self._log(f"[wzy-serve] warning: save_config failed: {e}")
 

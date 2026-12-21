@@ -784,16 +784,53 @@ int main() {
         cudaGetLastError();
     }
 
-    // Reserve VRAM for B resident sessions before the expert cache takes everything.
+    // Sessions are allocated FIRST and the expert cache takes what remains. The old order sized the
+    // experts from an estimate of session VRAM and left only a fragmented ~700 MiB tail, so the
+    // second/third session failed to allocate even when the estimate said it fit.
     {
-        size_t per = 0;
-        for (const auto& stg : stages) per = std::max(per, session_vram_bytes(stg, ctx_max));
-        const size_t leave_mib = (size_t) b_env * ((per + (1u << 20) - 1) >> 20);
-        char buf[32];
-        std::snprintf(buf, sizeof buf, "%zu", leave_mib);
-        setenv("WZY_LEAVE_MIB", buf, 1);
-        std::fprintf(stderr, "[wzy-batch] %d session(s) x %.0f MiB reserved from the expert budget\n",
-                     b_env, (double) per / 1048576.0);
+        size_t free0 = 0, total0 = 0, free1 = 0, total1 = 0;
+        CHECK(cudaSetDevice(stages[0].dev));
+        CHECK(cudaMemGetInfo(&free0, &total0));
+        if (nstages > 1) {
+            CHECK(cudaSetDevice(stages[1].dev));
+            CHECK(cudaMemGetInfo(&free1, &total1));
+        } else {
+            free1 = free0;
+        }
+        const size_t per0 = session_vram_bytes(stages[0], ctx_max);
+        const size_t per1 = session_vram_bytes(stages[nstages - 1], ctx_max);
+        const size_t min_expert_mib = std::getenv("WZY_MIN_EXPERT_MIB")
+                                          ? (size_t) std::atol(std::getenv("WZY_MIN_EXPERT_MIB")) : 8192;
+        const size_t min_expert = min_expert_mib << 20;
+        const size_t room0 = free0 > min_expert ? free0 - min_expert : 0;
+        const size_t room1 = free1 > min_expert ? free1 - min_expert : 0;
+        int fit = (int) std::min((size_t) WZY_MAX_SESS, std::min(room0 / per0, room1 / per1));
+        if (fit < b_env) {
+            std::fprintf(stderr, "[wzy-batch] WZY_BATCH=%d clamped to %d by free VRAM (%.0f / %.0f MiB, per %.0f MiB)\n",
+                         b_env, fit, free0 / 1048576.0, free1 / 1048576.0, (double) per0 / 1048576.0);
+            b_env = fit;
+        }
+        if (b_env < 1) {
+            std::fprintf(stderr, "[wzy-batch] not enough VRAM for a single session; lower WZY_CTX\n");
+            return 2;
+        }
+        nsess = b_env;
+        std::fprintf(stderr, "[wzy-batch] %d session(s), ~%.0f MiB/stage each; experts take the rest\n",
+                     nsess, (double) per0 / 1048576.0);
+        for (int i = 0; i < nsess; ++i) {
+            for (int si = 0; si < nstages; ++si) session_alloc(stages[si], sess[i], si, ctx_max);
+            sess[i].last_used = 0;
+            size_t f0 = 0, t0 = 0, f1 = 0, t1 = 0;
+            CHECK(cudaSetDevice(stages[0].dev));
+            CHECK(cudaMemGetInfo(&f0, &t0));
+            if (nstages > 1) {
+                CHECK(cudaSetDevice(stages[1].dev));
+                CHECK(cudaMemGetInfo(&f1, &t1));
+            }
+            std::fprintf(stderr, "[wzy-batch] session slot %d allocated (free %.0f / %.0f MiB)\n",
+                         i, f0 / 1048576.0, nstages > 1 ? f1 / 1048576.0 : f0 / 1048576.0);
+        }
+        setenv("WZY_LEAVE_MIB", "0", 1);   // experts take what remains after the sessions
     }
 
     for (int si = 0; si < nstages; ++si) alloc_stage_expert_vram(stages[si]);
@@ -945,37 +982,6 @@ int main() {
     // Free buffers that only the speculative / single-session paths use, to make room for sessions.
     // (Already released right after weight init; this is the idempotent guard.)
 
-    // Clamp the session count to what actually fits on both GPUs.
-    {
-        size_t free0 = 0, total0 = 0, free1 = 0, total1 = 0;
-        CHECK(cudaSetDevice(stages[0].dev));
-        CHECK(cudaMemGetInfo(&free0, &total0));
-        if (nstages > 1) {
-            CHECK(cudaSetDevice(stages[1].dev));
-            CHECK(cudaMemGetInfo(&free1, &total1));
-        } else {
-            free1 = free0;
-        }
-        const size_t per0 = session_vram_bytes(stages[0], ctx_max);
-        const size_t per1 = session_vram_bytes(stages[nstages - 1], ctx_max);
-        int fit = (int) std::min((size_t) WZY_MAX_SESS, std::min(free0 / per0, free1 / per1));
-        if (fit < b_env) {
-            std::fprintf(stderr, "[wzy-batch] WZY_BATCH=%d clamped to %d by free VRAM (%.0f MiB / %.0f MiB)\n",
-                         b_env, fit, free0 / 1048576.0, free1 / 1048576.0);
-            b_env = fit;
-        }
-        if (b_env < 1) {
-            std::fprintf(stderr, "[wzy-batch] not enough VRAM for a single session; lower WZY_CTX\n");
-            return 2;
-        }
-        nsess = b_env;
-    }
-
-    for (int i = 0; i < nsess; ++i) {
-        for (int si = 0; si < nstages; ++si) session_alloc(stages[si], sess[i], si, ctx_max);
-        sess[i].last_used = 0;
-        std::fprintf(stderr, "[wzy-batch] session slot %d allocated\n", i);
-    }
 
     if (pp2) {
         CHECK(cudaSetDevice(stages[0].dev));

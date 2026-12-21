@@ -13,6 +13,7 @@ Changes:
   * replay loop skips shapes recorded with a nullptr exec.
 """
 import shutil
+from pathlib import Path
 
 STG = "/home/liaoyang/wzy-flash-serve/src/wzy_stage_v2.cuh"
 
@@ -101,5 +102,5 @@ sub_once(
     "            }\n"
     "        }\n",
     "capture close v2")
-open(STG, "w", encoding="utf-8").write(s)
+Path(STG).write_text(s, encoding="utf-8")
 print("graph robustness patch applied")

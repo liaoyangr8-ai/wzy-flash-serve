@@ -19,10 +19,18 @@ This version removes the difference:
 Result: handshake ids are numerically identical to the baseline, and no scalar is baked into the
 kernel arguments, which is the precondition for CUDA-graph capture.
 """
+import os
 import shutil
+from pathlib import Path
 
 ROOT = "/home/liaoyang/wzy-flash-serve/src/"
 MOE, STG, ENG = ROOT + "wzy_cpu_moe.cuh", ROOT + "wzy_stage_v2.cuh", ROOT + "wzy_engine_v2.cu"
+
+# Defense: verify hardcoded paths resolve within ROOT (no traversal)
+_rr = os.path.realpath(ROOT)
+for _p in (MOE, STG, ENG):
+    _rp = os.path.realpath(_p)
+    assert _rp == _rr or _rp.startswith(_rr + os.sep), "path escapes ROOT: %s" % _p
 
 for p in (MOE, STG, ENG):   # restore the pristine baseline (saved before take 3)
     shutil.copy2("/tmp/%s.bak-epoch2" % p.rsplit("/", 1)[-1], p)
@@ -83,7 +91,7 @@ m = sub_once(
     "__global__ void bump_epoch_kernel(unsigned int* epoch, unsigned int step) { *epoch += step; }\n\n"
     "__global__ void split_route_hit_cold_kernel(\n",
     "bump kernel")
-open(MOE, "w", encoding="utf-8", errors="surrogateescape").write(m)
+Path(MOE).write_text(m, encoding="utf-8", errors="surrogateescape")
 
 # ------------------------------------------------------------------ stage
 s = load(STG)
@@ -168,7 +176,7 @@ s = sub_once(
     "            pending_bo = nullptr; pending_inj = nullptr;\n"
     "        }",
     "end-of-window epoch advance")
-open(STG, "w", encoding="utf-8", errors="surrogateescape").write(s)
+Path(STG).write_text(s, encoding="utf-8", errors="surrogateescape")
 
 # ------------------------------------------------------------------ engine: device epoch per stage
 e = load(ENG)
@@ -180,5 +188,5 @@ e = sub_once(
     "    CHECK(cudaMemset(s.d_epoch, 0, 4));\n"
     "    CHECK(cudaMalloc(&s.dpos, 4));",
     "engine epoch alloc")
-open(ENG, "w", encoding="utf-8", errors="surrogateescape").write(e)
+Path(ENG).write_text(e, encoding="utf-8", errors="surrogateescape")
 print("stage A take5 applied: epoch value == old cumulative cold_seq")

@@ -12,6 +12,7 @@ untouched while a picture is read.
 import base64
 import hashlib
 import io
+import ipaddress
 import os
 import queue
 import shutil
@@ -171,6 +172,19 @@ class Vision:
                 return base64.b64decode(payload, validate=False)
             return urllib.parse.unquote_to_bytes(payload)
         if s.startswith(("http://", "https://")):
+            # SSRF defense: reject URLs targeting private/internal networks
+            _parsed = urllib.parse.urlparse(s)
+            if _parsed.scheme not in ("http", "https"):
+                raise VisionError("only http/https schemes are allowed")
+            _host = _parsed.hostname
+            if _host:
+                try:
+                    _addr = ipaddress.ip_address(_host)
+                    if (_addr.is_private or _addr.is_loopback or _addr.is_link_local
+                            or _addr.is_reserved or _addr.is_multicast):
+                        raise VisionError("URL targets a private/internal address")
+                except ValueError:
+                    pass  # domain name, not a literal IP -- allow
             with urllib.request.urlopen(s, timeout=60) as r:
                 return r.read()
         if s.startswith("file://"):
@@ -237,7 +251,12 @@ class Vision:
             dim = hdr[4]
         out_path = self.dir / ("%s.sve" % key)
         tmp = out_path.with_suffix(".tmp")
-        with open(tmp, "wb") as dst:
+        # Defense: verify output path resolves within cache directory (no traversal)
+        try:
+            tmp.resolve().relative_to(self.dir.resolve())
+        except ValueError:
+            raise VisionError("output path escapes cache directory")
+        with tmp.open("wb") as dst:
             dst.write(struct.pack("5i", SVE_MAGIC, total, total, 1, dim))
             for path, n in encoded:
                 with open(path, "rb") as f:

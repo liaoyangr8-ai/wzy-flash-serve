@@ -16,9 +16,16 @@ Fix, in two deterministic steps, no new VRAM traffic:
      apply the max_q cap AFTER the sort, and iterate. The promoted subset becomes a pure function
      of the window's routed groups and the freq map.
 """
+import os
 import shutil
+from pathlib import Path
 
 STG = "/home/liaoyang/wzy-flash-serve/src/wzy_stage_v2.cuh"
+
+# Defense: verify hardcoded path resolves within the project src tree
+_rr = os.path.realpath("/home/liaoyang/wzy-flash-serve/src/")
+_rp = os.path.realpath(STG)
+assert _rp == _rr or _rp.startswith(_rr + os.sep), "path escapes src: %s" % STG
 
 s = open(STG, encoding="utf-8", errors="surrogateescape", newline="").read()
 shutil.copy2(STG, "/tmp/wzy_stage_v2.cuh.bak-promo")
@@ -86,5 +93,5 @@ sub_once(
     "            for (int gkey : pending_promo) {",
     "deterministic sort + cap")
 
-open(STG, "w", encoding="utf-8", errors="surrogateescape").write(s)
+Path(STG).write_text(s, encoding="utf-8", errors="surrogateescape")
 print("promo order patch applied")

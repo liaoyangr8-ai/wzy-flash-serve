@@ -168,6 +168,35 @@ static inline Q8 up_q8_cols(const Gguf& g, const char* name, int blk_from, int n
     return up_q8_slice(g.at(t), rows, cols, 0, 0, blk_from, nblk);
 }
 
+// ---- WZY_TP (T2): multi-range row pick of a q8_0 tensor (e.g. qkv = [q|k] full + [v half]) --------
+static inline Q8 up_q8_rows_pick(const Gguf& g, const char* name, const int* from, const int* cnt, int nparts) {
+    const TDesc* t = g.find(name);
+    if (!t) { std::fprintf(stderr, "missing %s\n", name); std::exit(3); }
+    const int cols = (int) t->d[0];
+    const int nb = cols / 32;
+    const uint8_t* src = g.at(t);
+    int tot = 0;
+    for (int i = 0; i < nparts; ++i) tot += cnt[i];
+    std::vector<uint8_t> codes((size_t) tot * cols);
+    std::vector<uint16_t> scales((size_t) tot * nb);
+    int w = 0;
+    for (int i = 0; i < nparts; ++i) {
+        for (int r = 0; r < cnt[i]; ++r, ++w) {
+            const uint8_t* row = src + (size_t) (from[i] + r) * nb * 34;
+            for (int b = 0; b < nb; ++b) {
+                std::memcpy(&scales[(size_t) w * nb + b], row + b * 34, 2);
+                std::memcpy(&codes[(size_t) w * cols + (size_t) b * 32], row + b * 34 + 2, 32);
+            }
+        }
+    }
+    Q8 q; q.rows = tot; q.cols = cols;
+    CHECK(cudaMalloc(&q.p, codes.size()));
+    CHECK(cudaMalloc(&q.s, scales.size() * 2));
+    CHECK(cudaMemcpy(q.p, codes.data(), codes.size(), cudaMemcpyHostToDevice));
+    CHECK(cudaMemcpy(q.s, scales.data(), scales.size() * 2, cudaMemcpyHostToDevice));
+    return q;
+}
+
 // ---- WZY_TP: the cross-card all-reduce.  With peer access enabled the kernel reads the other card's
 // buffer straight over NVLink (46.8 GB/s measured on this box), so a layer needs one launch and no copy:
 // out = local + peer.  n is HC*n_embd (10240 floats = 40 KiB) for every point we split.
@@ -265,6 +294,45 @@ static inline Dev up_f32(const Gguf& g, const char* name) {
     } else { std::fprintf(stderr, "type %u for %s\n", t->t, name); std::exit(4); }
     Dev d = alloc(n);
     CHECK(cudaMemcpy(d.p, h.data(), n * 4, cudaMemcpyHostToDevice));
+    return d;
+}
+
+// Row slice of a bf16 tensor (loaded on device already).
+static inline Bf up_bf_rows(const Gguf& g, const char* name, int row_from, int nrows) {
+    Bf full = up_bf(g, name);
+    Bf b; b.cols = full.cols; b.rows = nrows;
+    const size_t bytes = (size_t) nrows * full.cols * 2;
+    CHECK(cudaMalloc(&b.p, bytes));
+    CHECK(cudaMemcpy(b.p, full.p + (size_t) row_from * full.cols, bytes, cudaMemcpyDeviceToDevice));
+    CHECK(cudaDeviceSynchronize());
+    CHECK(cudaFree(full.p));
+    return b;
+}
+
+// Row slice of an f32 tensor with `cols` floats per row (cols=1 for 1-D vectors).
+static inline Dev up_f32_rows(const Gguf& g, const char* name, int row_from, int nrows, int cols) {
+    Dev full = up_f32(g, name);
+    Dev d = alloc((size_t) nrows * cols);
+    CHECK(cudaMemcpy(d.p, full.p + (size_t) row_from * cols, (size_t) nrows * cols * 4, cudaMemcpyDeviceToDevice));
+    CHECK(cudaDeviceSynchronize());
+    CHECK(cudaFree(full.p));
+    return d;
+}
+
+// Multi-range row pick of an f32 tensor with `cols` floats per row (conv1d: QKV rows x 4).
+static inline Dev up_f32_rows_pick(const Gguf& g, const char* name, int cols, const int* from, const int* cnt, int nparts) {
+    Dev full = up_f32(g, name);
+    int tot = 0;
+    for (int i = 0; i < nparts; ++i) tot += cnt[i];
+    Dev d = alloc((size_t) tot * cols);
+    int w = 0;
+    for (int i = 0; i < nparts; ++i) {
+        CHECK(cudaMemcpy(d.p + (size_t) w * cols, full.p + (size_t) from[i] * cols,
+                         (size_t) cnt[i] * cols * 4, cudaMemcpyDeviceToDevice));
+        w += cnt[i];
+    }
+    CHECK(cudaDeviceSynchronize());
+    CHECK(cudaFree(full.p));
     return d;
 }
 
@@ -420,7 +488,6 @@ __global__ void bcast_emb_to_r_kernel(const float* __restrict__ emb, float* __re
     float* dst = R + ((size_t) t * HC + c) * NE;
     for (int d = threadIdx.x; d < NE; d += blockDim.x) dst[d] = src[d];
 }
-
 // ==================================================================
 // DFlash2 drafter feature tap. Contract (incoai/Qwen3.8-Flash-Next-DFlash2 config.json):
 // the drafter consumes the COMPLETED output of target layers [5,15,25,35,45], averaged over the four
@@ -488,6 +555,14 @@ struct StageGpu {
     bool tp_owner_mode = false;
     int tp_card = 0;
     uint8_t* d_tp_owner = nullptr;
+    // ---- WZY_TP (T2): attention head-parallel split (GDN value-head halves; QSA later) ----
+    bool tp_attn_split = false;                 // this card computes half of the attention heads
+    int tp_ah0 = 0;                             // first original GDN v-head owned by this card
+    int ah_vh = VH;                             // local GDN value heads
+    int ah_qkv = QKV;                           // local GDN qkv rows (= 2*GQ + ah_vh*ST)
+    int ah_gv = GV;                             // local GDN v width (= ah_vh*ST)
+    Dev tp_attn_part;                           // local attention partial output (MAX_BATCH x NE)
+    const float* tp_peer_attn = nullptr;        // peer card's tp_attn_part as seen from this device
     unsigned int* d_tp_ar_done = nullptr;       // per-layer "peer finished reading my comb" seq (48 entries)
     const unsigned int* tp_peer_ar_done = nullptr;  // peer card's d_tp_ar_done as seen from this device
     int tp_zip_slot = -1;                       // resident zero-blob slot for experts the peer card owns
@@ -676,6 +751,12 @@ struct StageGpu {
         if (peer == nullptr) { err = "tp: no peer stage"; return false; }
         if (block.p == nullptr || peer->block.p == nullptr) { err = "tp: block buffers not allocated yet"; return false; }
         tp_peer_block = peer->block.p;
+        // T2: attention partial buffer (the attention head-split all-reduce reads it over NVLink).
+        if (tp_attn_part.p == nullptr || peer->tp_attn_part.p == nullptr) {
+            err = "tp: attn partial buffers not allocated yet";
+            return false;
+        }
+        tp_peer_attn = peer->tp_attn_part.p;
         return true;
     }
     // Prove the peer plane before anything depends on it: pattern on both cards, sum on this one, check.
@@ -972,28 +1053,39 @@ struct StageGpu {
             LP(1, l);
 
             if (!w.qsa) {
+                // WZY_TP (T2): head-parallel GDN -- this card runs ah_vh value heads (q/k duplicated), so
+                // every stride below is the LOCAL geometry; the wout output is a partial sum that the
+                // cross-card all-reduce at the end of this branch turns into the full attention output.
+                const int lvh = ah_vh, lqkv = ah_qkv, lgv = ah_gv;
                 if (T > MAX_W) {
-                    dense_q8(w.qkv, mixed.p, qkv.p, QKV, NE, T);
-                    dense_q8(w.wgate, mixed.p, z.p, GV, NE, T);
+                    dense_q8(w.qkv, mixed.p, qkv.p, lqkv, NE, T);
+                    dense_q8(w.wgate, mixed.p, z.p, lgv, NE, T);
                 } else {
                     quant_act_multi<<<((NE * T / 16) + 127) / 128, 128, 0, stream>>>(mixed.p, xq8, xs8, nullptr, nullptr, NE, T);
-                    launch_gemm_q8p(w.qkv.p, w.qkv.s, xq8, xs8, qkv.p, QKV, NE, T, stream);
-                    launch_gemm_q8p(w.wgate.p, w.wgate.s, xq8, xs8, z.p, GV, NE, T, stream);
+                    launch_gemm_q8p(w.qkv.p, w.qkv.s, xq8, xs8, qkv.p, lqkv, NE, T, stream);
+                    launch_gemm_q8p(w.wgate.p, w.wgate.s, xq8, xs8, z.p, lgv, NE, T, stream);
                 }
-                float* c_snap = save_snaps ? (conv_snaps.p + ((size_t) w.gdn_local * snap_rows + snap_offset) * QKV * 3) : nullptr;
-                float* s_snap = save_snaps ? (ssm_snaps.p + ((size_t) w.gdn_local * snap_rows + snap_offset) * VH * ST * ST) : nullptr;
+                float* c_snap = save_snaps ? (conv_snaps.p + ((size_t) w.gdn_local * snap_rows + snap_offset) * lqkv * 3) : nullptr;
+                float* s_snap = save_snaps ? (ssm_snaps.p + ((size_t) w.gdn_local * snap_rows + snap_offset) * lvh * ST * ST) : nullptr;
 
-                fused_gdn_conv_l2_multi<<<QKV / 128, 128, 0, stream>>>(
-                    conv[l].p, qkv.p, w.conv1d.p, convout.p, QKV, 2 * GH, EPS, T, c_snap, par_use);
-                fused_gdn_ab_multi<<<(2 * VH + 7) / 8, 256, 0, stream>>>(
-                    mixed.p, w.alpha.p, w.beta.p, w.dtb.p, w.ssm_a.p, decay.p, bt.p, NE, VH, T);
-                fused_gdn_step_norm_multi<<<VH, dim3(128, 4), 0, stream>>>(
-                    ssm[l].p, convout.p, decay.p, bt.p, z.p, w.ssm_norm.p, EPS, on.p, GH, VH, T, s_snap, par_use);
-                dense_q8(w.wout, on.p, block.p, NE, GV, T);
-                // NOTE (TP2 T1): attention is DUPLICATED on both cards in this mode (identical weights, identical
-                // inputs -> identical output), so there is NO cross-card sum here.  The T0 placeholder call
-                // (tp_allreduce over block.p, gated on tp_on) doubled the attention output once tp_on was
-                // switched on -- removed.  A later TP2 stage that SPLITS attention re-adds its own all-reduce.
+                fused_gdn_conv_l2_multi<<<lqkv / 128, 128, 0, stream>>>(
+                    conv[l].p, qkv.p, w.conv1d.p, convout.p, lqkv, 2 * GH, EPS, T, c_snap, par_use);
+                fused_gdn_ab_multi<<<(2 * lvh + 7) / 8, 256, 0, stream>>>(
+                    mixed.p, w.alpha.p, w.beta.p, w.dtb.p, w.ssm_a.p, decay.p, bt.p, NE, lvh, T);
+                fused_gdn_step_norm_multi<<<lvh, dim3(128, 4), 0, stream>>>(
+                    ssm[l].p, convout.p, decay.p, bt.p, z.p, w.ssm_norm.p, EPS, on.p, GH, lvh, T, s_snap, par_use,
+                    tp_attn_split ? tp_ah0 : 0);
+                if (tp_attn_split && c.tp_ar) {
+                    // T2: partial attention output -> NVLink all-reduce into block.p (both cards hold half
+                    // the value heads; block.p must be the FULL attention output for the FFN half).
+                    dense_q8(w.wout, on.p, tp_attn_part.p, NE, lgv, T);
+                    const unsigned int aseq = c.tp_base + (unsigned int) (l - l_begin) + 1u;
+                    tp_signal_kernel<<<1, 1, 0, stream>>>(d_tp_flag + 48 + l, aseq);
+                    tp_ar_wait_kernel<<<(T * NE + 255) / 256, 256, 0, stream>>>(
+                        block.p, tp_attn_part.p, tp_peer_attn, tp_peer_flag + 48 + l, aseq, T * NE);
+                } else {
+                    dense_q8(w.wout, on.p, block.p, NE, lgv, T);
+                }
             } else {
                 const int ql = w.qsa_local;
                 if (T > MAX_W) {
@@ -1786,10 +1878,10 @@ struct StageGpu {
         for (int l = l_begin; l < l_end; ++l) {
             LayerW& w = L[l];
             if (w.qsa) continue;
-            const float* cs = conv_snaps.p + ((size_t) w.gdn_local * snap_rows + acc_idx) * (QKV * 3);
-            const float* ss = ssm_snaps.p + ((size_t) w.gdn_local * snap_rows + acc_idx) * (VH * ST * ST);
-            CHECK(cudaMemcpyAsync(conv[l].p, cs, (size_t) QKV * 3 * 4, cudaMemcpyDeviceToDevice, stream));
-            CHECK(cudaMemcpyAsync(ssm[l].p, ss, (size_t) VH * ST * ST * 4, cudaMemcpyDeviceToDevice, stream));
+            const float* cs = conv_snaps.p + ((size_t) w.gdn_local * snap_rows + acc_idx) * (ah_qkv * 3);
+            const float* ss = ssm_snaps.p + ((size_t) w.gdn_local * snap_rows + acc_idx) * (ah_vh * ST * ST);
+            CHECK(cudaMemcpyAsync(conv[l].p, cs, (size_t) ah_qkv * 3 * 4, cudaMemcpyDeviceToDevice, stream));
+            CHECK(cudaMemcpyAsync(ssm[l].p, ss, (size_t) ah_vh * ST * ST * 4, cudaMemcpyDeviceToDevice, stream));
         }
         if (has_ple) {
             const float* ps = ple_snaps.p + (size_t) acc_idx * (HCD * PLE_HIST);
@@ -1933,8 +2025,8 @@ struct StageGpu {
     void reset_state() {
         CHECK(cudaSetDevice(dev));
         for (int l = l_begin; l < l_end; ++l) {
-            if (conv[l].p) CHECK(cudaMemsetAsync(conv[l].p, 0, (size_t) QKV * 3 * 4, stream));
-            if (ssm[l].p) CHECK(cudaMemsetAsync(ssm[l].p, 0, (size_t) VH * ST * ST * 4, stream));
+            if (conv[l].p) CHECK(cudaMemsetAsync(conv[l].p, 0, (size_t) ah_qkv * 3 * 4, stream));
+            if (ssm[l].p) CHECK(cudaMemsetAsync(ssm[l].p, 0, (size_t) ah_vh * ST * ST * 4, stream));
         }
         if (n_qsa > 0) {
             CHECK(cudaMemsetAsync(idx_tail.p, 0, idx_tail.n * 4, stream));

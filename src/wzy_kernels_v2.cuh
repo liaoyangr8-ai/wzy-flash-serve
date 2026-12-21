@@ -916,7 +916,7 @@ __global__ void __launch_bounds__(512) fused_gdn_step_norm_multi(
     const float* __restrict__ decay, const float* __restrict__ bt,
     const float* __restrict__ z, const float* __restrict__ gamma, float eps,
     float* __restrict__ y_out, int hk, int hv, int T,
-    float* __restrict__ state_snaps = nullptr, const int* __restrict__ parent = nullptr) {
+    float* __restrict__ state_snaps = nullptr, const int* __restrict__ parent = nullptr, int h0 = 0) {
     __shared__ float sk[128], sq[128];
     __shared__ float red_kv[4][128], red_o[4][128];
     __shared__ float wsum[4];
@@ -925,7 +925,7 @@ __global__ void __launch_bounds__(512) fused_gdn_step_norm_multi(
     const int col = threadIdx.x;     // 0..127
     const int rg = threadIdx.y;      // 0..3 (each rg owns 32 rows)
     const int tid = rg * 128 + col;
-    const int qh = head % hk;
+    const int qh = (head + h0) % hk;   // WZY_TP (T2): this card's v-head block may start at h0
     const size_t row_stride = (size_t) hv * 128;
     const int C = 2 * hk * 128 + hv * 128; // 10240
     const int GV_W = hv * 128;             // 6144

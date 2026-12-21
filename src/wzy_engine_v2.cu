@@ -350,17 +350,40 @@ static void init_stage_weights_and_state(StageGpu& s, int dev, int lb, int le, i
             w.hc_inj[h] = up_bf(g, name);
         }
         if (!w.qsa) {
-            w.qkv = up_q8(g, q("attn_qkv.weight"));
-            w.wgate = up_q8(g, q("attn_gate.weight"));
-            w.wout = up_q8(g, q("ssm_out.weight"));
-            w.alpha = up_bf(g, q("ssm_alpha.weight"));
-            w.beta = up_bf(g, q("ssm_beta.weight"));
-            w.ssm_a = up_f32(g, q("ssm_a"));
-            w.dtb = up_f32(g, q("ssm_dt.bias"));
-            w.conv1d = up_f32(g, q("ssm_conv1d.weight"));
-            w.ssm_norm = up_f32(g, q("ssm_norm.weight"));
-            s.conv[l] = alloc0((size_t) QKV * 3);
-            s.ssm[l] = alloc0((size_t) VH * ST * ST);
+            if (s.tp_attn_split) {
+                // WZY_TP (T2): head-parallel GDN.  This card keeps the FULL q/k projections (2*GQ rows)
+                // and only its own value heads [h0, h0+ah_vh): local qkv = [q | k | v_slice] (contiguous
+                // per part, so one multi-range pick builds it), gate/alpha/beta/dt/ssm_a/conv slice rows,
+                // wout slices columns (its v dims), and the state tensors are sized for ah_vh heads.
+                const int h0 = s.tp_ah0;
+                const int lvh = s.ah_vh;
+                const int qk = 2 * GQ;
+                const int qfrom[2] = { 0, qk + h0 * ST };
+                const int qcnt[2]  = { qk, lvh * ST };
+                w.qkv = up_q8_rows_pick(g, q("attn_qkv.weight"), qfrom, qcnt, 2);
+                w.wgate = up_q8_rows(g, q("attn_gate.weight"), h0 * ST, lvh * ST);
+                w.wout = up_q8_cols(g, q("ssm_out.weight"), (h0 * ST) / 32, (lvh * ST) / 32);
+                w.alpha = up_bf_rows(g, q("ssm_alpha.weight"), h0, lvh);
+                w.beta = up_bf_rows(g, q("ssm_beta.weight"), h0, lvh);
+                w.ssm_a = up_f32_rows(g, q("ssm_a"), h0, lvh, 1);
+                w.dtb = up_f32_rows(g, q("ssm_dt.bias"), h0, lvh, 1);
+                w.conv1d = up_f32_rows_pick(g, q("ssm_conv1d.weight"), 4, qfrom, qcnt, 2);
+                w.ssm_norm = up_f32(g, q("ssm_norm.weight"));
+                s.conv[l] = alloc0((size_t) s.ah_qkv * 3);
+                s.ssm[l] = alloc0((size_t) s.ah_vh * ST * ST);
+            } else {
+                w.qkv = up_q8(g, q("attn_qkv.weight"));
+                w.wgate = up_q8(g, q("attn_gate.weight"));
+                w.wout = up_q8(g, q("ssm_out.weight"));
+                w.alpha = up_bf(g, q("ssm_alpha.weight"));
+                w.beta = up_bf(g, q("ssm_beta.weight"));
+                w.ssm_a = up_f32(g, q("ssm_a"));
+                w.dtb = up_f32(g, q("ssm_dt.bias"));
+                w.conv1d = up_f32(g, q("ssm_conv1d.weight"));
+                w.ssm_norm = up_f32(g, q("ssm_norm.weight"));
+                s.conv[l] = alloc0((size_t) QKV * 3);
+                s.ssm[l] = alloc0((size_t) VH * ST * ST);
+            }
         } else {
             w.wq = up_q8(g, q("attn_q.weight"));
             w.wk = up_q8(g, q("attn_k.weight"));
@@ -381,8 +404,10 @@ static void init_stage_weights_and_state(StageGpu& s, int dev, int lb, int le, i
     }
 
     // GDN verify window snapshots
-    s.conv_snaps = alloc0((size_t) s.n_gdn * MAX_W * QKV * 3);
-    s.ssm_snaps = alloc0((size_t) s.n_gdn * MAX_W * VH * ST * ST);
+    // WZY_TP (T2): snapshots follow the LOCAL GDN geometry (ah_qkv rows / ah_vh heads), which halves them
+    // when the attention is head-split (~450 MiB per card back into the expert budget).
+    s.conv_snaps = alloc0((size_t) s.n_gdn * MAX_W * s.ah_qkv * 3);
+    s.ssm_snaps = alloc0((size_t) s.n_gdn * MAX_W * s.ah_vh * ST * ST);
 
     // 256K RoPE tables
     s.cos_tab = alloc(h_cos.size());
@@ -471,10 +496,15 @@ static void init_stage_weights_and_state(StageGpu& s, int dev, int lb, int le, i
     s.comb = alloc0((size_t) MAX_BATCH * NE);
     // WZY_TP (TP2 T1): all-reduced MoE output + lockstep flags (peer reads them over NVLink).
     s.tp_comb_out = alloc0((size_t) MAX_BATCH * NE);
-    CHECK(cudaMalloc(&s.d_tp_flag, 48 * 4));
-    CHECK(cudaMemset(s.d_tp_flag, 0, 48 * 4));
+    // WZY_TP (T2): the attention head-split needs [48..95] of the lockstep flag array plus a partial
+    // output buffer.  Both are allocated ONLY when T2 is on, so the default (PP2) allocation sequence
+    // -- and therefore the expert slot budget and the token stream -- stays byte-identical.
+    const int tp_flag_n = s.tp_attn_split ? 96 : 48;
+    CHECK(cudaMalloc(&s.d_tp_flag, tp_flag_n * 4));
+    CHECK(cudaMemset(s.d_tp_flag, 0, tp_flag_n * 4));
     CHECK(cudaMalloc(&s.d_tp_ar_done, 48 * 4));
     CHECK(cudaMemset(s.d_tp_ar_done, 0, 48 * 4));
+    if (s.tp_attn_split) s.tp_attn_part = alloc0((size_t) MAX_BATCH * NE);
     CHECK(cudaMalloc(&s.d_tp_dbg, 48 * 4));        // WZY_TP_DUMP: per-layer checksum of the MoE output
     CHECK(cudaMemset(s.d_tp_dbg, 0, 48 * 4));
     s.ffact = alloc0((size_t) MAX_BATCH * TOPK * NFF);
@@ -722,6 +752,20 @@ int main() {
     // probe tells us whether the VRAM budget allows it at all: dense x2 + the same total expert slots.
     const bool tp_boot = pp2 && std::getenv("WZY_TP") != nullptr && std::atoi(std::getenv("WZY_TP")) != 0;
     if (pp2) {
+        // WZY_TP (T2): attention head-parallel geometry must be known BEFORE the weights are loaded, so the
+        // GDN tensors are sliced (q/k duplicated, value heads halved; wout column-sliced) and the GDN state
+        // / snapshot buffers are sized for the local head count.  WZY_TP_ATTN=0 keeps the T1 duplicated
+        // attention (A/B switch).
+        const bool tp_attn = tp_boot && (std::getenv("WZY_TP_ATTN") == nullptr
+                                         || std::atoi(std::getenv("WZY_TP_ATTN")) != 0);
+        for (int si = 0; si < nstages; ++si) {
+            StageGpu& st = stages[si];
+            st.tp_attn_split = tp_attn;
+            st.tp_ah0 = tp_attn ? si * (VH / 2) : 0;
+            st.ah_vh = tp_attn ? (VH / 2) : VH;
+            st.ah_qkv = 2 * GQ + st.ah_vh * ST;
+            st.ah_gv = st.ah_vh * ST;
+        }
         init_stage_weights_and_state(stages[0], 0, 0, tp_boot ? 48 : split_layer, ctx_max, g, h_cos, h_sin);
         init_stage_weights_and_state(stages[1], 1, tp_boot ? 0 : split_layer, 48, ctx_max, g, h_cos, h_sin);
         if (tp_boot)

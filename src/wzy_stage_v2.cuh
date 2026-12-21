@@ -476,6 +476,17 @@ struct StageGpu {
     int tp_eid_lo = 0, tp_eid_hi = NEXP;       // experts [lo,hi) owned by this card (EP split, T2)
     int tp_chunk = 0;                          // 0 = off; >0 = chunked cold-service depth (layers)
     int tp_served = 0;                         // next layer the chunked service owes
+    // ---- WZY_TP (TP2 T1): cross-card lockstep MoE all-reduce ----
+    Dev tp_comb_out;                            // all-reduced MoE output: pending_bo of the next layer in tp mode
+    unsigned int* d_tp_flag = nullptr;          // per-layer "comb ready" seq (48 entries, device memory)
+    const float* tp_peer_comb = nullptr;        // peer card's comb.p as seen from this device (NVLink)
+    const unsigned int* tp_peer_flag = nullptr; // peer card's d_tp_flag as seen from this device
+    unsigned int* d_tp_ar_done = nullptr;       // per-layer "peer finished reading my comb" seq (48 entries)
+    const unsigned int* tp_peer_ar_done = nullptr;  // peer card's d_tp_ar_done as seen from this device
+    int tp_zip_slot = -1;                       // resident zero-blob slot for experts the peer card owns
+    uint32_t tp_seq = 0;                        // lockstep sequence base; both cards advance identically
+    bool tp_warmup = false;                     // boot warmup: run the TP kernels without the lockstep AR
+    float* d_tp_dbg = nullptr;                  // WZY_TP_DUMP: per-layer checksum of the MoE output (48)
     int ctx_max = MAX_CTX_256K;
     int n_qsa = 0, n_gdn = 0;
     cudaStream_t stream = nullptr;
@@ -689,6 +700,7 @@ struct StageGpu {
                         const unsigned int* h_win_mask = nullptr, const int* h_par = nullptr) {
         CHECK(cudaSetDevice(dev));
         tp_served = l_begin;   // WZY_TP: the chunked service owes every layer of this pass
+        const uint32_t tp_base = tp_seq;   // TP2: lockstep sequence base for this pass
         // WZY_LAYER_PROF=1: time one layer's phases with CUDA events (one-shot, then stays off).
         static const bool lp_on = std::getenv("WZY_LAYER_PROF") != nullptr;
         // DFlash2 feature tap: the ring is allocated in `alloc_stage_expert_vram` BEFORE the expert budget
@@ -824,6 +836,8 @@ struct StageGpu {
         c.host_pack = host_pack;
         c.cpu_pool = cpu_pool;
         c.base_seq = base_seq;
+        c.tp_base = tp_base;
+        c.tp_ar = tp_on && !tp_warmup;
         c.cold_inline = cold_inline;
         c.inline_service = inline_service;
         c.peer_s0 = peer_s0;
@@ -844,12 +858,13 @@ struct StageGpu {
                 lp_T = T;
                 lp_pending = true;      // computed on the next call: syncing here would deadlock (GPU waits for CPU cold experts)
             }
-            c.pending_bo = comb.p;
+            c.pending_bo = c.tp_ar ? tp_comb_out.p : comb.p;
             c.pending_inj = inject.p;
             dflash_pend_layer = l;
             rf_service_step(l, c);
         }
         rf_tail(c);
+        if (tp_on) tp_seq += (uint32_t) (l_end - l_begin);
 
         if (capturing) {
             cudaGraph_t g = nullptr;
@@ -968,9 +983,10 @@ struct StageGpu {
                 fused_gdn_step_norm_multi<<<VH, dim3(128, 4), 0, stream>>>(
                     ssm[l].p, convout.p, decay.p, bt.p, z.p, w.ssm_norm.p, EPS, on.p, GH, VH, T, s_snap, par_use);
                 dense_q8(w.wout, on.p, block.p, NE, GV, T);
-                // WZY_TP: wout is row-parallel (each card sums its half of GV), so the attention output is
-                // the sum of the two cards' partials.  One 40 KiB read over NVLink, measured at 4 us.
-                if (tp_on && tp_peer_block != nullptr) tp_allreduce(block.p, block.p, tp_peer_block, NE * T, stream);
+                // NOTE (TP2 T1): attention is DUPLICATED on both cards in this mode (identical weights, identical
+                // inputs -> identical output), so there is NO cross-card sum here.  The T0 placeholder call
+                // (tp_allreduce over block.p, gated on tp_on) doubled the attention output once tp_on was
+                // switched on -- removed.  A later TP2 stage that SPLITS attention re-adds its own all-reduce.
             } else {
                 const int ql = w.qsa_local;
                 if (T > MAX_W) {
@@ -1036,9 +1052,7 @@ struct StageGpu {
                         qg.p, l_vkq, l_vks, l_vvq, l_vvs, l_hkq, l_hks, l_hvq, l_hvs, sel_ids, dpos, attn.p, KV_VRAM_RING, d_wmask);
                 }
                 dense_q8(w.wo, attn.p, block.p, NE, QD, T);
-                // WZY_TP: wo is row-parallel (each card sums its half of QD), so the attention output is
-                // the sum of the two cards' partials.  One 40 KiB read over NVLink, measured at 4 us.
-                if (tp_on && tp_peer_block != nullptr) tp_allreduce(block.p, block.p, tp_peer_block, NE * T, stream);
+                // NOTE (TP2 T1): QSA output is duplicated across the cards (no cross-card sum) -- see the GDN branch.
             }
 
     }
@@ -1049,6 +1063,12 @@ struct StageGpu {
         const int T = c.T;
         const uint8_t* host_pack = c.host_pack;
         CpuMoePool* cpu_pool = c.cpu_pool;
+            // TP2: before this layer's combine overwrites `comb.p`, make sure the peer card has finished
+            // reading it (its all-reduce for layer l-1 reads our comb.p over NVLink).
+            if (c.tp_ar && l > l_begin && tp_peer_ar_done != nullptr) {
+                tp_ar_done_wait_kernel<<<1, 1, 0, stream>>>(tp_peer_ar_done + l - 1,
+                                                           c.tp_base + (unsigned int) (l - 1 - l_begin) + 1u);
+            }
             // FFN half: fold Attention's gr_write straight into FFN's gr_read!
             // Note: `inject` holds Attention's inject; save to `ple_q` (unused scratch) or write before overwriting `inject`
             LP(2, l);
@@ -1067,7 +1087,8 @@ struct StageGpu {
                 split_route_hit_cold_kernel<<<1, 512, 0, stream>>>(
                     (const int*) sids.p, swts.p, T, d_lut, l, dslots, res_swts.p,
                     grp_slot, grp_cnt, grp_e, d_ngroups, eq16, es16, d_cold_req + l,
-                    d_epoch, l - l_begin, static_cap, d_adapt_ref, mkey + l);
+                    d_epoch, l - l_begin, static_cap, d_adapt_ref, mkey + l,
+                    tp_eid_lo, tp_eid_hi, tp_zip_slot);
 
                 launch_gemm_q8p(w.sh_gate.p, w.sh_gate.s, eq32, es32, sff.p, NFF, NE, T, stream);
                 launch_gemm_q8p(w.sh_up.p, w.sh_up.s, eq32, es32, sup.p, NFF, NE, T, stream);
@@ -1079,7 +1100,7 @@ struct StageGpu {
                 exp_down_2r_grouped<<<dim3(NE / 64, total_k), 256, 0, stream>>>(
                     xblobs, grp_slot, grp_cnt, grp_e, d_ngroups, dq16, ds16, parts.p);
                 moe_combine_shared_multi<<<dim3((NE + 255) / 256, T), 256, 0, stream>>>(
-                    parts.p, res_swts.p, sshared.p, sgate.p, comb.p, NE, TOPK);
+                    parts.p, res_swts.p, sshared.p, sgate.p, comb.p, NE, TOPK, (tp_on && tp_eid_lo > 0) ? 0 : 1);
                 wait_and_add_cold_out_kernel<<<(T * NE + 255) / 256, 256, 0, stream>>>(
                     comb.p, d_cold_out[l], d_cold_req + l, d_epoch, l - l_begin, T * NE, mkey + l);
             } else {
@@ -1094,7 +1115,8 @@ struct StageGpu {
                 dense_q8(w.sh_down, tmp_ff.p, sshared.p, NE, NFF, T);
                 launch_gemm_bf16(w.s_gate_inp.p, mixed2.p, sgate.p, 1, NE, T, stream);
 
-                map_slots_lut_multi<<<(total_k + 31) / 32, 32, 0, stream>>>((const int*) sids.p, total_k, d_lut, l, dslots, dmisses, mkey);
+                map_slots_lut_multi<<<(total_k + 31) / 32, 32, 0, stream>>>((const int*) sids.p, total_k, d_lut, l, dslots, dmisses, mkey,
+                                                                             tp_eid_lo, tp_eid_hi, tp_zip_slot, (float*) swts.p);
                 if (T == 1) {
                     exp_scales_multi<<<(total_k + 31) / 32, 32, 0, stream>>>(xblobs, d_pack, dslots, total_k, exsc.p);
                     exp_gu_vec<<<(total_k * NFF + 7) / 8, 256, 0, stream>>>(xblobs, d_pack, dslots, total_k, eq16, es16, ffact.p, exsc.p);
@@ -1109,7 +1131,20 @@ struct StageGpu {
                         xblobs, d_pack, grp_slot, grp_cnt, grp_e, d_ngroups, total_k, dq16, ds16, parts.p, nullptr);
                 }
                 moe_combine_shared_multi<<<dim3((NE + 255) / 256, T), 256, 0, stream>>>(
-                    parts.p, swts.p, sshared.p, sgate.p, comb.p, NE, TOPK);
+                    parts.p, swts.p, sshared.p, sgate.p, comb.p, NE, TOPK, (tp_on && tp_eid_lo > 0) ? 0 : 1);
+            }
+            if (c.tp_ar) {
+                // TP2 lockstep: publish this card's partial (after a system fence), then read the peer's and
+                // write the all-reduced output. peer_flag/peer_comb are the peer card's buffers over NVLink.
+                const unsigned int tseq = c.tp_base + (unsigned int) (l - l_begin) + 1u;
+                tp_signal_kernel<<<1, 1, 0, stream>>>(d_tp_flag + l, tseq);
+                tp_ar_wait_kernel<<<(T * NE + 255) / 256, 256, 0, stream>>>(
+                    tp_comb_out.p, comb.p, tp_peer_comb, tp_peer_flag + l, tseq, T * NE);
+                tp_signal_kernel<<<1, 1, 0, stream>>>(d_tp_ar_done + l, tseq);   // peer may reuse its comb now
+            }
+            static const bool tp_dump = std::getenv("WZY_TP_DUMP") != nullptr;
+            if (tp_dump && d_tp_dbg != nullptr) {
+                tp_dbg_sum_kernel<<<1, 1, 0, stream>>>(c.tp_ar ? tp_comb_out.p : comb.p, T * NE, d_tp_dbg + l);
             }
             // Width-invariance probe (WZY_DBG_TOPS): signature of row 0 only, so the comparison
             // between W=1 and W>1 is about row 0's arithmetic, never about the extra rows.
@@ -1134,6 +1169,43 @@ struct StageGpu {
         int* self_l = c.self_l;
             if (inline_service && use_cpu_pool && cold_inline && l > l_begin) {
                 service_one_cold_layer(l - 1, host_pack, cpu_pool, base_seq, T, false);
+            }
+            if (c.tp_ar) {   // TP2 lockstep (not during the warmup pass: that one uses the chunked path below)
+                // TP2 lockstep: serve own layer l, then the peer card's layer l.  BOTH loops block until the
+                // GPU has published ready_seq: a non-blocking own loop can leave the last layer unserved after
+                // the pass ends (the GPU then spins forever in wait_and_add_cold_out), and a lagging own loop
+                // also stalls the peer's all-reduce.  Blocking both makes each layer a clean two-card barrier.
+                while (self_l != nullptr && *self_l <= l) {
+                    const uint32_t want_s = base_seq + (uint32_t) (*self_l - l_begin) + 1u;
+                    uint64_t spins = 0;
+                    const auto ts0 = std::chrono::steady_clock::now();
+                    while (h_cold_req[*self_l].ready_seq != want_s) {
+                        _mm_pause();
+                        if ((++spins & 0x0FFFFFFFull) == 0) {
+                            const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - ts0).count();
+                            wzy_trace("[tp] STALL own layer=%d dev=%d want=%u el=%.1fs\n", *self_l, dev, (unsigned) want_s, el);
+                            if (el > 45.0) { wzy_trace("[tp] FATAL own-layer stall >45s abort\n"); std::abort(); }
+                        }
+                    }
+                    service_one_cold_layer(*self_l, host_pack, cpu_pool, base_seq, T, false);
+                    ++(*self_l);
+                }
+                while (peer_s0 != nullptr && peer_l0 != nullptr && *peer_l0 <= l) {
+                    const uint32_t want0 = peer_base + (uint32_t) (*peer_l0 - peer_s0->l_begin) + 1u;
+                    uint64_t spins = 0;
+                    const auto ts0 = std::chrono::steady_clock::now();
+                    while (peer_s0->h_cold_req[*peer_l0].ready_seq != want0) {
+                        _mm_pause();
+                        if ((++spins & 0x0FFFFFFFull) == 0) {
+                            const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - ts0).count();
+                            wzy_trace("[tp] STALL peer layer=%d dev=%d want=%u el=%.1fs\n", *peer_l0, peer_s0->dev, (unsigned) want0, el);
+                            if (el > 45.0) { wzy_trace("[tp] FATAL peer-layer stall >45s abort\n"); std::abort(); }
+                        }
+                    }
+                    peer_s0->service_one_cold_layer(*peer_l0, host_pack, cpu_pool, peer_base, T, false);
+                    ++(*peer_l0);
+                }
+                return;
             }
             // WZY_TP chunked service: keep the enqueue at most `tp_chunk` layers deep, then let the host catch up
             if (!inline_service && use_cpu_pool && tp_chunk > 0 && (l + 1 - tp_served) >= tp_chunk) {

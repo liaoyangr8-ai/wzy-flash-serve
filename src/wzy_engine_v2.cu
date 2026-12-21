@@ -469,6 +469,14 @@ static void init_stage_weights_and_state(StageGpu& s, int dev, int lb, int le, i
 
     s.parts = alloc0((size_t) MAX_BATCH * TOPK * NE);
     s.comb = alloc0((size_t) MAX_BATCH * NE);
+    // WZY_TP (TP2 T1): all-reduced MoE output + lockstep flags (peer reads them over NVLink).
+    s.tp_comb_out = alloc0((size_t) MAX_BATCH * NE);
+    CHECK(cudaMalloc(&s.d_tp_flag, 48 * 4));
+    CHECK(cudaMemset(s.d_tp_flag, 0, 48 * 4));
+    CHECK(cudaMalloc(&s.d_tp_ar_done, 48 * 4));
+    CHECK(cudaMemset(s.d_tp_ar_done, 0, 48 * 4));
+    CHECK(cudaMalloc(&s.d_tp_dbg, 48 * 4));        // WZY_TP_DUMP: per-layer checksum of the MoE output
+    CHECK(cudaMemset(s.d_tp_dbg, 0, 48 * 4));
     s.ffact = alloc0((size_t) MAX_BATCH * TOPK * NFF);
     s.exsc = alloc0((size_t) MAX_BATCH * TOPK * 3);
 
@@ -605,7 +613,9 @@ static void alloc_stage_expert_vram(StageGpu& s) {
     }
     const size_t res_b = reserve_mib * 1024ull * 1024ull;
     const size_t budget = free_b > res_b + 64 * PER ? (free_b - res_b) : (free_b / 2);
-    const int max_stage_experts = (s.l_end - s.l_begin) * NEXP;
+    // WZY_TP (EP2): each card only ever uses the experts it owns, so the slot budget is sized for that half.
+    const bool tp_ep = s.tp_on && (s.tp_eid_lo > 0 || s.tp_eid_hi < NEXP);
+    const int max_stage_experts = (s.l_end - s.l_begin) * (tp_ep ? (s.tp_eid_hi - s.tp_eid_lo) : NEXP);
     // WZY_EXPERT_CAP pins the slot count so the hot/cold expert split is reproducible across runs
     // and across engines (tests/parity.py compares the batch engine against this one).
     const int cap_env = std::getenv("WZY_EXPERT_CAP") ? std::atoi(std::getenv("WZY_EXPERT_CAP")) : 0;
@@ -619,7 +629,13 @@ static void alloc_stage_expert_vram(StageGpu& s) {
     s.adapt_cap = std::min(std::max(0, s.cap - core_keep), std::min(6144, adapt_want));
     s.static_cap = s.cap - s.adapt_cap;
     s.ring_owner.assign(std::max(1, s.adapt_cap), -1);
-    CHECK(cudaMalloc(&s.xblobs, (size_t) s.cap * PER));
+    CHECK(cudaMalloc(&s.xblobs, (size_t) (s.cap + (tp_ep ? 1 : 0)) * PER));
+    if (tp_ep) {
+        // One extra resident slot holds an all-zero blob: routed selections owned by the PEER card are parked
+        // on it (their routing weight is zeroed too), so nothing is fetched over PCIe and nothing is added.
+        s.tp_zip_slot = s.cap;
+        CHECK(cudaMemset(s.xblobs + (size_t) s.cap * PER, 0, PER));
+    }
     CHECK(cudaMemGetInfo(&free_b, &total_b));
     std::fprintf(stderr, "[wzy-v2] GPU%d layers [%d..%d): %d VRAM expert slots (%d static + %d adaptive, %.2f GiB), %.0f MiB free\n",
                  s.dev, s.l_begin, s.l_end, s.cap, s.static_cap, s.adapt_cap,
@@ -704,12 +720,24 @@ int main() {
     std::vector<StageGpu> stages(nstages);
     // WZY_TP (TP2 T0 probe): both cards hold every layer's dense weights (the compute split is T1+); this
     // probe tells us whether the VRAM budget allows it at all: dense x2 + the same total expert slots.
-    const bool tp_boot = pp2 && std::getenv("WZY_TP") != nullptr;
+    const bool tp_boot = pp2 && std::getenv("WZY_TP") != nullptr && std::atoi(std::getenv("WZY_TP")) != 0;
     if (pp2) {
         init_stage_weights_and_state(stages[0], 0, 0, tp_boot ? 48 : split_layer, ctx_max, g, h_cos, h_sin);
         init_stage_weights_and_state(stages[1], 1, tp_boot ? 0 : split_layer, 48, ctx_max, g, h_cos, h_sin);
         if (tp_boot)
             std::fprintf(stderr, "[wzy-tp] both stages hold layers 0..48 (dense weights duplicated)%c", (char) 10);
+        if (tp_boot) {
+            // TP2: the head runs on stage 1 only (has_head is true for both since l_end == 48 there).  Free
+            // stage 0's copy BEFORE the expert budget is derived: ~675 MiB of output.weight = ~245 slots.
+            CHECK(cudaSetDevice(stages[0].dev));
+            cudaFree(stages[0].headq.p); cudaFree(stages[0].headq.s);
+            cudaFree(stages[0].head_down.p); cudaFree(stages[0].head_up.p);
+            cudaFree(stages[0].headnorm.p); cudaFree(stages[0].hlogits.p);
+            stages[0].headq = Q8(); stages[0].head_down = Q8(); stages[0].head_up = Q8();
+            stages[0].headnorm = Dev(); stages[0].hlogits = Dev();
+            stages[0].has_head = false;
+            std::fprintf(stderr, "[wzy-tp] stage0 head freed (stage1 owns the head in TP2)%c", (char) 10);
+        }
     } else {
         init_stage_weights_and_state(stages[0], 0, 0, 48, ctx_max, g, h_cos, h_sin);
     }
@@ -727,21 +755,34 @@ int main() {
         mtp.init(stages.back().dev, g, mtp_dir, dv_path, stages.back().stream);
     }
 
-    for (int si = 0; si < nstages; ++si) alloc_stage_expert_vram(stages[si]);
-    // WZY_TP (TP2 T0): wire the cross-card peer plane and prove it before anything depends on it.
-    // Off by default: without the env var nothing here runs and the binary behaves exactly as before.
-    if (std::getenv("WZY_TP") != nullptr && nstages == 2) {
-        // Chunked cold service inside each pass: 48 layers per stage overflow the launch queue if the host
-        // waits until the enqueue returns (deadlock), and per-layer inline service is 81 ms/window.
-        const int chunk = std::getenv("WZY_TP_CHUNK") ? std::max(2, std::atoi(std::getenv("WZY_TP_CHUNK"))) : 24;
-        for (auto& s : stages) s.tp_chunk = chunk;
-        // WZY_TP_SPLIT=1: expert-id split (card 0 owns the first half, card 1 the second).  T2 wires the kernels.
-        if (std::getenv("WZY_TP_SPLIT") != nullptr) {
-            stages[0].tp_eid_lo = 0;           stages[0].tp_eid_hi = NEXP / 2;
-            stages[1].tp_eid_lo = NEXP / 2;    stages[1].tp_eid_hi = NEXP;
-            std::fprintf(stderr, "[wzy-tp] expert split on: card0 owns [0,%d), card1 owns [%d,%d)%c", NEXP / 2,
-                         NEXP / 2, NEXP, (char) 10);
+    // WZY_TP (TP2 T1): both cards run all 48 layers; experts split by id (EP2: card0 [0,256), card1
+    // [256,512)), attention duplicated.  Must be set BEFORE the VRAM budget is derived (the slot budget
+    // and the profile prefill are filtered by the owned expert range).
+    if (tp_boot && nstages == 2) {
+        stages[0].tp_on = true; stages[1].tp_on = true;
+        stages[0].tp_eid_lo = 0;        stages[0].tp_eid_hi = NEXP / 2;
+        stages[1].tp_eid_lo = NEXP / 2; stages[1].tp_eid_hi = NEXP;
+        // Isolation test: WZY_TP_CARD0ALL=1 -> card0 owns EVERY expert, card1 owns none (its partial is the
+        // shared-expert-free zero vector).  The all-reduced output must then equal the single-card result
+        // bit for bit, i.e. the token stream must match the non-TP build exactly.
+        if (std::getenv("WZY_TP_CARD0ALL") != nullptr) {
+            stages[1].tp_eid_lo = NEXP; stages[1].tp_eid_hi = NEXP;
+            std::fprintf(stderr, "[wzy-tp] CARD0ALL isolation mode: card0 owns all experts, card1 owns none%c", (char) 10);
+        } else {
+            std::fprintf(stderr, "[wzy-tp] TP2 on: card0 experts [0,%d), card1 experts [%d,%d); attention duplicated%c",
+                         NEXP / 2, NEXP / 2, NEXP, (char) 10);
         }
+    }
+    for (int si = 0; si < nstages; ++si) alloc_stage_expert_vram(stages[si]);
+    // WZY_TP (TP2 T1): wire the cross-card peer plane (block buffers for the T0 probe, comb/flags for the
+    // lockstep MoE all-reduce) and prove it before anything depends on it.  Off by default.
+    if (tp_boot && nstages == 2) {
+        stages[0].tp_peer_comb = stages[1].comb.p;
+        stages[0].tp_peer_flag = stages[1].d_tp_flag;
+        stages[0].tp_peer_ar_done = stages[1].d_tp_ar_done;
+        stages[1].tp_peer_comb = stages[0].comb.p;
+        stages[1].tp_peer_flag = stages[0].d_tp_flag;
+        stages[1].tp_peer_ar_done = stages[0].d_tp_ar_done;
         std::string tperr;
         const bool w0 = stages[0].tp_wire_peer(&stages[1], tperr);
         const bool w1 = stages[1].tp_wire_peer(&stages[0], tperr);
@@ -838,6 +879,7 @@ int main() {
                 if (filled >= stg.cap) break;
                 const int l = pr.first, e = pr.second;
                 if (l < stg.l_begin || l >= stg.l_end) continue;
+                if (stg.tp_on && (e < stg.tp_eid_lo || e >= stg.tp_eid_hi)) continue;   // TP2 EP2: own experts only
                 const int gkey = l * NEXP + e;
                 if (stg.h_lut[gkey] >= 0) continue;
                 const int vslot = filled++;
@@ -1075,6 +1117,14 @@ int main() {
     for (int t = 0; t < MAX_W; ++t) dummy_toks[t] = 760;
     stage_ple_window(dummy_toks, MAX_W, false);
 
+    // WZY_TP: warmup runs each card's full pass without the lockstep all-reduce (tp_warmup) -- the two warmup
+    // passes are sequential here, so a cross-card spin would deadlock.  It only warms kernels/cublas.
+    // During warmup the chunked cold service (tp_chunk) keeps the 48-layer enqueue shallow; the lockstep
+    // path is off (tp_warmup), so the TP service block in rf_service_step is skipped and the chunk path runs.
+    if (tp_boot && nstages == 2) {
+        stages[0].tp_warmup = true; stages[1].tp_warmup = true;
+        stages[0].tp_chunk = 24;    stages[1].tp_chunk = 24;
+    }
     for (int si = 0; si < nstages; ++si) {
         StageGpu& stg = stages[si];
         CHECK(cudaSetDevice(stg.dev));
@@ -1083,6 +1133,10 @@ int main() {
         stg.service_cold_layers(host_pack, &cpu_pool, bseq, 1);
         CHECK(cudaStreamSynchronize(stg.stream));
         stg.reset_state();
+    }
+    if (tp_boot && nstages == 2) {
+        stages[0].tp_warmup = false; stages[1].tp_warmup = false;
+        stages[0].tp_chunk = 0;      stages[1].tp_chunk = 0;
     }
     if (mtp.enabled) {
         stage_one_emb(mtp.h_emb_stage, 760);
@@ -1134,10 +1188,14 @@ int main() {
                 if (s1_stop.load(std::memory_order_acquire)) break;
                 last_seq = seq;
                 const int W = s1_job.W;
-                CHECK(cudaStreamWaitEvent(stages[1].stream, ev_s0_done, 0));
-                CHECK(cudaMemcpyPeerAsync(stages[1].R.p, stages[1].dev,
-                                          stages[0].R.p, stages[0].dev,
-                                          (size_t) W * HCD * 4, stages[1].stream));
+                if (!tp_boot) {
+                    // PP2: stage 1 waits for stage 0's residual and starts from the window's embedding only via
+                    // the R hand-off.  TP2: both cards run all 48 layers from the same embedding; no hand-off.
+                    CHECK(cudaStreamWaitEvent(stages[1].stream, ev_s0_done, 0));
+                    CHECK(cudaMemcpyPeerAsync(stages[1].R.p, stages[1].dev,
+                                              stages[0].R.p, stages[0].dev,
+                                              (size_t) W * HCD * 4, stages[1].stream));
+                }
                 s1_job.s1_base = stages[1].cold_seq;
                 stages[1].record_forward(h_pos, h_emb, h_ple, W, s1_job.need_logits, s1_job.save_snaps,
                                          host_pack, &cpu_pool, s1_job.want_top16, 0, false, nullptr, 0, nullptr,
@@ -1240,6 +1298,41 @@ int main() {
             std::fprintf(stderr, "[IN] pos=%d W=%d emb0=%.9g emb_sum=%.9g ple0=%.9g ple_sum=%.9g%c",
                          base_pos, W, (double) h_emb[0], se, (double) h_ple[0], sp, (char) 10);
         }
+        if (tp_boot) {
+            // ---- TP2 (WZY_TP): both cards run all 48 layers in lockstep; card0's driver also services card1's
+            // cold experts (the CPU pool is single-job, so one thread must own it).  Stage 1's enqueue runs on
+            // the s1 worker thread CONCURRENTLY: card0's layer-l all-reduce spins on card1's layer-l flag.
+            s1_job.W = W;
+            s1_job.need_logits = need_logits;
+            s1_job.save_snaps = save_snaps;
+            s1_job.fast_greedy = fast_greedy;
+            s1_job.want_top16 = want_top16;
+            s1_job.pos_rows = pos_rows;
+            s1_job.par = par;
+            s1_job.win_mask = win_mask;
+            const uint32_t jseq = s1_req_seq.load(std::memory_order_relaxed) + 1u;
+            s1_req_seq.store(jseq, std::memory_order_release);
+            int l1_served = stages[1].l_begin;
+            const uint32_t s1_base = stages[1].cold_seq;
+            const auto tw1 = std::chrono::steady_clock::now();
+            stages[0].record_forward(h_pos, h_emb, h_ple, W, false, save_snaps, host_pack, &cpu_pool, want_top16, 0, false,
+                                     &stages[1], s1_base, &l1_served, &l0_served, toks, pos_rows, win_mask, par);
+            const auto tw2 = std::chrono::steady_clock::now();
+            while (s1_done_seq.load(std::memory_order_acquire) != jseq) _mm_pause();
+            CHECK(cudaSetDevice(stages[0].dev));
+            CHECK(cudaStreamSynchronize(stages[0].stream));
+            CHECK(cudaSetDevice(stages[1].dev));
+            CHECK(cudaStreamSynchronize(stages[1].stream));
+            stages[0].promote_cold(host_pack, W, promote);
+            stages[1].promote_cold(host_pack, W, promote);
+            const auto tw3 = std::chrono::steady_clock::now();
+            if (!is_prefill_step) {
+                prof_enq_ms += std::chrono::duration<double, std::milli>(tw1 - tw0).count();
+                prof_s0_ms  += std::chrono::duration<double, std::milli>(tw2 - tw1).count();
+                prof_s1_ms  += std::chrono::duration<double, std::milli>(tw3 - tw2).count();
+                ++prof_wins;
+            }
+        } else {
         stages[0].record_forward(h_pos, h_emb, h_ple, W, !pp2 && need_logits, save_snaps, host_pack, &cpu_pool, want_top16, 0, false,
                                  nullptr, 0, nullptr, &l0_served, toks, pos_rows, win_mask, par);
 
@@ -1283,6 +1376,21 @@ int main() {
             stages[0].service_cold_layers(host_pack, &cpu_pool, s0_base, W);
             stages[0].promote_cold(host_pack, W, promote);
             CHECK(cudaStreamSynchronize(stages[0].stream));
+        }
+        }
+        // WZY_TP_DUMP: print the first window's per-layer MoE-output checksums for both stages (diagnostic).
+        if (std::getenv("WZY_TP_DUMP") != nullptr) {
+            static int dump_wins = 0;
+            if (dump_wins < 1) {
+                for (int si = 0; si < nstages; ++si) {
+                    float hb[48];
+                    CHECK(cudaSetDevice(stages[si].dev));
+                    CHECK(cudaMemcpy(hb, stages[si].d_tp_dbg, 48 * 4, cudaMemcpyDeviceToHost));
+                    for (int q = stages[si].l_begin; q < stages[si].l_end; ++q)
+                        std::fprintf(stderr, "[TPDBG w0 s%d l=%d W=%d] %.9g%c", si, q, W, hb[q], (char) 10);
+                }
+                dump_wins++;
+            }
         }
     };
 
@@ -1378,7 +1486,9 @@ int main() {
     auto run_prefill_range = [&](const int* all_ids, int nprompt, int p_begin, int p_end) {
         const int total_pf = p_end - p_begin;
         if (total_pf <= 0) return;
-        if (total_pf <= 192) {
+        // WZY_TP (TP2): the TC prefill path (wzy_prefill_tc.cuh) is PP2-shaped, so TP2 prefill goes through the
+        // windowed record_forward path (correct, slower) until the TC prefill learns the TP layout.
+        if (tp_boot || total_pf <= 192) {
             for (int p = p_begin; p < p_end; ) {
                 const int step_w = std::min((int) MAX_W, p_end - p);
                 run_verify_window(all_ids + p, step_w, p, false, true, false, false, true);
@@ -2260,6 +2370,9 @@ int main() {
         prof_enq_ms = prof_s0_ms = prof_s1_ms = prof_mtp_ms = prof_stage_ms = 0.0;
         prof_wins = 0;
         const auto t_dec0 = std::chrono::steady_clock::now();
+        const double svc_pool0 = StageGpu::g_svc_pool_ms;
+        const double svc_spin0 = StageGpu::g_svc_spin_ms;
+        const long long svc_calls0 = StageGpu::g_svc_calls;
         static const int wzy_pipe_tok = std::getenv("WZY_PIPE_TOK") ? std::max(0, std::atoi(std::getenv("WZY_PIPE_TOK"))) : 0;
         // Tree verify (README 11). 0 = off; the linear verify path is untouched and stays the default.
         const int wzy_tree = std::getenv("WZY_TREE") ? std::atoi(std::getenv("WZY_TREE")) : 0;
@@ -2936,11 +3049,16 @@ int main() {
         const long long dlk = lk1 - lk0, dvh = vh1 - vh0, dpr = pr1 - pr0;
         const double hit_rate = dlk > 0 ? (double) dvh / (double) dlk : 1.0;
         if (prof_wins > 0 && std::getenv("WZY_DEC_PROF") != nullptr) {
-            std::fprintf(stderr, "[DEC-PROF gen=%d wins=%d (%.2f tok/win)] total=%.1fms (%.2f ms/win) | enq=%.2fms s0=%.2fms s1=%.2fms mtp=%.2fms (per win: enq=%.2f s0=%.2f s1=%.2f mtp=%.2f stage=%.2f) | hit=%.2f%% promo=%lld%c",
+            std::fprintf(stderr, "[DEC-PROF gen=%d wins=%d (%.2f tok/win)] total=%.1fms (%.2f ms/win) | enq=%.2fms s0=%.2fms s1=%.2fms mtp=%.2fms (per win: enq=%.2f s0=%.2f s1=%.2f mtp=%.2f stage=%.2f) | svc_pool=%.2fms svc_spin=%.2fms svc_calls=%lld (per win: pool=%.2f spin=%.2f calls=%.1f) | hit=%.2f%% promo=%lld%c",
                          generated, prof_wins, (double) generated / prof_wins, dec_ms, dec_ms / prof_wins,
                          prof_enq_ms, prof_s0_ms, prof_s1_ms, prof_mtp_ms,
                          prof_enq_ms / prof_wins, prof_s0_ms / prof_wins, prof_s1_ms / prof_wins, prof_mtp_ms / prof_wins,
-                         prof_stage_ms / prof_wins, hit_rate * 100.0, dpr, (char) 10);
+                         prof_stage_ms / prof_wins,
+                         StageGpu::g_svc_pool_ms - svc_pool0, StageGpu::g_svc_spin_ms - svc_spin0,
+                         StageGpu::g_svc_calls - svc_calls0,
+                         (StageGpu::g_svc_pool_ms - svc_pool0) / prof_wins, (StageGpu::g_svc_spin_ms - svc_spin0) / prof_wins,
+                         (double) (StageGpu::g_svc_calls - svc_calls0) / prof_wins,
+                         hit_rate * 100.0, dpr, (char) 10);
         }
         if (wzy_tree > 0) {
             std::fprintf(stderr, "[TREE] wins=%lld nodes=%lld (%.2f nodes/win) bfork=%lld of %d total wins%c",

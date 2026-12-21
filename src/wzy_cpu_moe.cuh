@@ -67,7 +67,8 @@ __global__ void split_route_hit_cold_kernel(
     int* __restrict__ grp_slot, int* __restrict__ grp_cnt, int* __restrict__ grp_e, int* __restrict__ d_ngroups,
     const signed char* __restrict__ eq16, const float* __restrict__ es16,
     ColdLayerReq* __restrict__ req, const uint32_t* __restrict__ d_epoch, int lay_off,
-    int static_cap = 0, uint8_t* __restrict__ d_adapt_ref = nullptr, int* __restrict__ d_ncold_out = nullptr) {
+    int static_cap = 0, uint8_t* __restrict__ d_adapt_ref = nullptr, int* __restrict__ d_ncold_out = nullptr,
+    int eid_lo = 0, int eid_hi = NEXP, int zip_slot = -1) {
     const uint32_t seq_id = (*d_epoch) + (uint32_t) lay_off + 1u;   // Stage A: epoch + layer offset
     const int eid = threadIdx.x; // 0..511
     const int total_k = T * TOPK;
@@ -78,11 +79,19 @@ __global__ void split_route_hit_cold_kernel(
     }
     __syncthreads();
 
+    // WZY_TP (EP2): an expert the OTHER card owns is parked on the resident zero blob and its routing
+    // weight is dropped, so the combine adds exactly 0 for it and nothing is fetched over PCIe.
+    const bool ep_split = (eid_lo > 0 || eid_hi < NEXP);
     for (int e = eid; e < total_k; e += 512) {
         const int gkey = layer * NEXP + sids[e];
         const int sl = d_lut[gkey];
         dslots[e] = (sl >= 0) ? sl : -(1 + gkey);
         res_swts[e] = (sl >= 0) ? swts[e] : 0.0f;
+        if (ep_split && (sids[e] < eid_lo || sids[e] >= eid_hi)) {
+            dslots[e] = zip_slot;
+            res_swts[e] = 0.0f;
+            continue;
+        }
         if (d_adapt_ref != nullptr && sl >= static_cap) {
             const int r = sl - static_cap;
             // Fire-and-forget posted write (NO PCIe read of `d_adapt_ref[r] == 0` -> zero GPU stall!)
@@ -92,11 +101,14 @@ __global__ void split_route_hit_cold_kernel(
     __syncthreads();
 
     if (eid < NEXP) {
+        // A peer-owned expert must contribute nothing, but this thread still has to reach __syncthreads():
+        // so it skips the work by shrinking the loop bound instead of returning.
+        const bool owns = !ep_split || (eid >= eid_lo && eid < eid_hi);
         const int gkey = layer * NEXP + eid;
         const int sl = d_lut[gkey];
         int buf_e[GRP_MAX];
         int c = 0;
-        for (int e = 0; e < total_k; ++e) {
+        for (int e = 0; e < (owns ? total_k : 0); ++e) {
             if (sids[e] == eid) {
                 buf_e[c++] = e;
                 if (c == GRP_MAX) {
@@ -207,6 +219,50 @@ __global__ void wait_and_add_cold_out_kernel(float* __restrict__ comb, const vol
         asm volatile("ld.volatile.global.f32 %0, [%1];" : "=f"(cv) : "l"(cold_out + i) : "memory");
         comb[i] += cv;
     }
+}
+// System-scope (cross-GPU over NVLink) accesses.  Plain ld.global of PEER device memory may be served
+// from the reader's own L1/L2 copy of an earlier layer's value, which silently corrupts the sum; the
+// .sys-scope forms are coherent with the owning GPU.  Measured cost: ~4 us for a 40 KiB read.
+__device__ __forceinline__ unsigned int tp_ld_sys_u32(const unsigned int* p) {
+    unsigned int v;
+    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+    return v;
+}
+__device__ __forceinline__ float tp_ld_sys_f32(const float* p) {
+    float v;
+    asm volatile("ld.relaxed.sys.global.f32 %0, [%1];" : "=f"(v) : "l"(p) : "memory");
+    return v;
+}
+__global__ void tp_ar_done_wait_kernel(const unsigned int* __restrict__ flag, unsigned int seq) {
+    while (tp_ld_sys_u32(flag) != seq) { }
+}
+
+// ---- WZY_TP (TP2): cross-card lockstep all-reduce of the MoE combine output --------------------
+// Each card writes its own partial (`comb`) at the end of layer l's FFN half; `tp_signal_kernel`
+// publishes the per-layer sequence number with a system-scope release, so the peer can order its read.
+// `tp_ar_wait_kernel` spins on the peer's flag (peer device memory over NVLink), then writes
+// out = local + peer.  out is a separate buffer (never in-place: the peer reads `local` concurrently).
+__global__ void tp_signal_kernel(unsigned int* flag, unsigned int seq) {
+    asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(flag), "r"(seq) : "memory");
+}
+
+__global__ void tp_ar_wait_kernel(float* __restrict__ out, const float* __restrict__ local,
+                                  const float* __restrict__ peer,
+                                  const unsigned int* __restrict__ peer_flag, unsigned int seq, int n) {
+    if (threadIdx.x == 0) {
+        while (tp_ld_sys_u32(peer_flag) != seq) { }
+    }
+    __syncthreads();
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = local[i] + tp_ld_sys_f32(peer + i);
+}
+
+// WZY_TP_DUMP diagnostic: deterministic per-layer checksum of the MoE output (single thread, double sum).
+__global__ void tp_dbg_sum_kernel(const float* __restrict__ x, int n, float* __restrict__ out) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    double s = 0.0;
+    for (int i = 0; i < n; ++i) s += (double) x[i];
+    *out = (float) s;
 }
 
 // ==================================================================

@@ -37,6 +37,8 @@ struct RfCtx {
     const uint8_t* host_pack = nullptr;
     CpuMoePool* cpu_pool = nullptr;
     uint32_t base_seq = 0;            // handshake epoch base of this window
+    uint32_t tp_base = 0;             // TP2 lockstep sequence base (record_forward entry)
+    bool tp_ar = false;               // TP2 lockstep all-reduce active for this pass (off during warmup)
     bool cold_inline = true;
     bool inline_service = false;
     StageGpu* peer_s0 = nullptr;      // peer GPU stage (TP2 cold drain)

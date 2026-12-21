@@ -1220,9 +1220,18 @@ __global__ void router_gate_top10_fused(const unsigned short* __restrict__ Wg,
 // ==================================================================
 __global__ void map_slots_lut_multi(const int* __restrict__ ids, int total_k, const int* __restrict__ lut,
                                     int layer, int* __restrict__ slots, int* __restrict__ misses,
-                                    int* __restrict__ miss_key) {
+                                    int* __restrict__ miss_key,
+                                    int eid_lo = 0, int eid_hi = NEXP, int zip_slot = -1,
+                                    float* __restrict__ swts = nullptr) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= total_k) return;
+    // WZY_TP (EP2): an expert the OTHER card owns is parked on the resident zero slot -- no host
+    // fetch, and its routing weight is cleared so the combine contributes exactly 0 for it.
+    if (ids[i] < eid_lo || ids[i] >= eid_hi) {
+        slots[i] = zip_slot;
+        if (swts != nullptr) swts[i] = 0.f;
+        return;
+    }
     const int gkey = layer * NEXP + ids[i];
     const int s = lut[gkey];
     slots[i] = (s >= 0) ? s : -(1 + gkey);
@@ -1406,12 +1415,14 @@ __global__ void silu_mul_quant32_multi(const float* __restrict__ gate, const flo
 }
 __global__ void moe_combine_shared_multi(const float* __restrict__ parts, const float* __restrict__ wts,
                                          const float* __restrict__ shared, const float* __restrict__ sgate,
-                                         float* __restrict__ out, int n, int k) {
+                                        float* __restrict__ out, int n, int k, int add_shared = 1) {
     const int t = blockIdx.y;
     const int d = blockIdx.x * blockDim.x + threadIdx.x;
     if (d >= n) return;
     const float sg = 1.0f / (1.0f + __expf(-sgate[t]));
-    float s = shared[(size_t) t * n + d] * sg;
+    // WZY_TP (EP2): the shared expert is computed by BOTH cards (duplicated dense weights); only the
+    // card that owns expert id 0 adds it, so the cross-card sum counts it exactly once.
+    float s = add_shared ? shared[(size_t) t * n + d] * sg : 0.0f;
     const float* wt = wts + (size_t) t * k;
     const float* pt = parts + (size_t) t * k * n;
     #pragma unroll

@@ -1222,12 +1222,15 @@ __global__ void map_slots_lut_multi(const int* __restrict__ ids, int total_k, co
                                     int layer, int* __restrict__ slots, int* __restrict__ misses,
                                     int* __restrict__ miss_key,
                                     int eid_lo = 0, int eid_hi = NEXP, int zip_slot = -1,
-                                    float* __restrict__ swts = nullptr) {
+                                    float* __restrict__ swts = nullptr,
+                                    const uint8_t* __restrict__ owner = nullptr, int card = 0) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= total_k) return;
     // WZY_TP (EP2): an expert the OTHER card owns is parked on the resident zero slot -- no host
     // fetch, and its routing weight is cleared so the combine contributes exactly 0 for it.
-    if (ids[i] < eid_lo || ids[i] >= eid_hi) {
+    const bool mine = (owner != nullptr) ? (owner[layer * NEXP + ids[i]] == (uint8_t) card)
+                                         : (ids[i] >= eid_lo && ids[i] < eid_hi);
+    if (!mine) {
         slots[i] = zip_slot;
         if (swts != nullptr) swts[i] = 0.f;
         return;

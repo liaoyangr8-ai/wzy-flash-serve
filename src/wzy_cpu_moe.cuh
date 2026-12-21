@@ -68,7 +68,8 @@ __global__ void split_route_hit_cold_kernel(
     const signed char* __restrict__ eq16, const float* __restrict__ es16,
     ColdLayerReq* __restrict__ req, const uint32_t* __restrict__ d_epoch, int lay_off,
     int static_cap = 0, uint8_t* __restrict__ d_adapt_ref = nullptr, int* __restrict__ d_ncold_out = nullptr,
-    int eid_lo = 0, int eid_hi = NEXP, int zip_slot = -1) {
+    int eid_lo = 0, int eid_hi = NEXP, int zip_slot = -1,
+    const uint8_t* __restrict__ owner = nullptr, int card = 0) {
     const uint32_t seq_id = (*d_epoch) + (uint32_t) lay_off + 1u;   // Stage A: epoch + layer offset
     const int eid = threadIdx.x; // 0..511
     const int total_k = T * TOPK;
@@ -81,13 +82,17 @@ __global__ void split_route_hit_cold_kernel(
 
     // WZY_TP (EP2): an expert the OTHER card owns is parked on the resident zero blob and its routing
     // weight is dropped, so the combine adds exactly 0 for it and nothing is fetched over PCIe.
-    const bool ep_split = (eid_lo > 0 || eid_hi < NEXP);
+    const bool ep_split = (owner != nullptr) || (eid_lo > 0 || eid_hi < NEXP);
+    auto is_mine = [&](int eid_x) {
+        return owner != nullptr ? (owner[layer * NEXP + eid_x] == (uint8_t) card)
+                                : (eid_x >= eid_lo && eid_x < eid_hi);
+    };
     for (int e = eid; e < total_k; e += 512) {
         const int gkey = layer * NEXP + sids[e];
         const int sl = d_lut[gkey];
         dslots[e] = (sl >= 0) ? sl : -(1 + gkey);
         res_swts[e] = (sl >= 0) ? swts[e] : 0.0f;
-        if (ep_split && (sids[e] < eid_lo || sids[e] >= eid_hi)) {
+        if (ep_split && !is_mine(sids[e])) {
             dslots[e] = zip_slot;
             res_swts[e] = 0.0f;
             continue;
@@ -103,7 +108,8 @@ __global__ void split_route_hit_cold_kernel(
     if (eid < NEXP) {
         // A peer-owned expert must contribute nothing, but this thread still has to reach __syncthreads():
         // so it skips the work by shrinking the loop bound instead of returning.
-        const bool owns = !ep_split || (eid >= eid_lo && eid < eid_hi);
+        const bool owns = (owner != nullptr) ? (owner[layer * NEXP + eid] == (uint8_t) card)
+                                             : (!ep_split || (eid >= eid_lo && eid < eid_hi));
         const int gkey = layer * NEXP + eid;
         const int sl = d_lut[gkey];
         int buf_e[GRP_MAX];

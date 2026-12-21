@@ -481,6 +481,13 @@ struct StageGpu {
     unsigned int* d_tp_flag = nullptr;          // per-layer "comb ready" seq (48 entries, device memory)
     const float* tp_peer_comb = nullptr;        // peer card's comb.p as seen from this device (NVLink)
     const unsigned int* tp_peer_flag = nullptr; // peer card's d_tp_flag as seen from this device
+    // ---- WZY_TP (TP2 T1.5): balanced EP split -- owner[l*NEXP+e] = card id, assigned by within-layer profile
+    // rank parity so BOTH cards' VRAM holds equally hot experts (the union is the globally hottest 2*cap
+    // experts of the layer, instead of "hottest of each id half").  Falls back to the [lo,hi) range test
+    // when d_tp_owner is null. ----
+    bool tp_owner_mode = false;
+    int tp_card = 0;
+    uint8_t* d_tp_owner = nullptr;
     unsigned int* d_tp_ar_done = nullptr;       // per-layer "peer finished reading my comb" seq (48 entries)
     const unsigned int* tp_peer_ar_done = nullptr;  // peer card's d_tp_ar_done as seen from this device
     int tp_zip_slot = -1;                       // resident zero-blob slot for experts the peer card owns
@@ -1088,7 +1095,8 @@ struct StageGpu {
                     (const int*) sids.p, swts.p, T, d_lut, l, dslots, res_swts.p,
                     grp_slot, grp_cnt, grp_e, d_ngroups, eq16, es16, d_cold_req + l,
                     d_epoch, l - l_begin, static_cap, d_adapt_ref, mkey + l,
-                    tp_eid_lo, tp_eid_hi, tp_zip_slot);
+                    tp_eid_lo, tp_eid_hi, tp_zip_slot,
+                    tp_owner_mode ? d_tp_owner : nullptr, tp_card);
 
                 launch_gemm_q8p(w.sh_gate.p, w.sh_gate.s, eq32, es32, sff.p, NFF, NE, T, stream);
                 launch_gemm_q8p(w.sh_up.p, w.sh_up.s, eq32, es32, sup.p, NFF, NE, T, stream);
@@ -1100,7 +1108,8 @@ struct StageGpu {
                 exp_down_2r_grouped<<<dim3(NE / 64, total_k), 256, 0, stream>>>(
                     xblobs, grp_slot, grp_cnt, grp_e, d_ngroups, dq16, ds16, parts.p);
                 moe_combine_shared_multi<<<dim3((NE + 255) / 256, T), 256, 0, stream>>>(
-                    parts.p, res_swts.p, sshared.p, sgate.p, comb.p, NE, TOPK, (tp_on && tp_eid_lo > 0) ? 0 : 1);
+                    parts.p, res_swts.p, sshared.p, sgate.p, comb.p, NE, TOPK,
+                    (tp_on && (tp_owner_mode ? (tp_card != 0) : (tp_eid_lo > 0))) ? 0 : 1);
                 wait_and_add_cold_out_kernel<<<(T * NE + 255) / 256, 256, 0, stream>>>(
                     comb.p, d_cold_out[l], d_cold_req + l, d_epoch, l - l_begin, T * NE, mkey + l);
             } else {
@@ -1116,7 +1125,8 @@ struct StageGpu {
                 launch_gemm_bf16(w.s_gate_inp.p, mixed2.p, sgate.p, 1, NE, T, stream);
 
                 map_slots_lut_multi<<<(total_k + 31) / 32, 32, 0, stream>>>((const int*) sids.p, total_k, d_lut, l, dslots, dmisses, mkey,
-                                                                             tp_eid_lo, tp_eid_hi, tp_zip_slot, (float*) swts.p);
+                                                                             tp_eid_lo, tp_eid_hi, tp_zip_slot, (float*) swts.p,
+                                                                             tp_owner_mode ? d_tp_owner : nullptr, tp_card);
                 if (T == 1) {
                     exp_scales_multi<<<(total_k + 31) / 32, 32, 0, stream>>>(xblobs, d_pack, dslots, total_k, exsc.p);
                     exp_gu_vec<<<(total_k * NFF + 7) / 8, 256, 0, stream>>>(xblobs, d_pack, dslots, total_k, eq16, es16, ffact.p, exsc.p);
@@ -1131,7 +1141,8 @@ struct StageGpu {
                         xblobs, d_pack, grp_slot, grp_cnt, grp_e, d_ngroups, total_k, dq16, ds16, parts.p, nullptr);
                 }
                 moe_combine_shared_multi<<<dim3((NE + 255) / 256, T), 256, 0, stream>>>(
-                    parts.p, swts.p, sshared.p, sgate.p, comb.p, NE, TOPK, (tp_on && tp_eid_lo > 0) ? 0 : 1);
+                    parts.p, swts.p, sshared.p, sgate.p, comb.p, NE, TOPK,
+                    (tp_on && (tp_owner_mode ? (tp_card != 0) : (tp_eid_lo > 0))) ? 0 : 1);
             }
             if (c.tp_ar) {
                 // TP2 lockstep: publish this card's partial (after a system fence), then read the peer's and

@@ -614,8 +614,8 @@ static void alloc_stage_expert_vram(StageGpu& s) {
     const size_t res_b = reserve_mib * 1024ull * 1024ull;
     const size_t budget = free_b > res_b + 64 * PER ? (free_b - res_b) : (free_b / 2);
     // WZY_TP (EP2): each card only ever uses the experts it owns, so the slot budget is sized for that half.
-    const bool tp_ep = s.tp_on && (s.tp_eid_lo > 0 || s.tp_eid_hi < NEXP);
-    const int max_stage_experts = (s.l_end - s.l_begin) * (tp_ep ? (s.tp_eid_hi - s.tp_eid_lo) : NEXP);
+    const bool tp_ep = s.tp_on && (s.tp_owner_mode || s.tp_eid_lo > 0 || s.tp_eid_hi < NEXP);
+    const int max_stage_experts = (s.l_end - s.l_begin) * (tp_ep ? NEXP / 2 : NEXP);
     // WZY_EXPERT_CAP pins the slot count so the hot/cold expert split is reproducible across runs
     // and across engines (tests/parity.py compares the batch engine against this one).
     const int cap_env = std::getenv("WZY_EXPERT_CAP") ? std::atoi(std::getenv("WZY_EXPERT_CAP")) : 0;
@@ -764,19 +764,31 @@ int main() {
         mtp.init(stages.back().dev, g, mtp_dir, dv_path, stages.back().stream);
     }
 
-    // WZY_TP (TP2 T1): both cards run all 48 layers; experts split by id (EP2: card0 [0,256), card1
-    // [256,512)), attention duplicated.  Must be set BEFORE the VRAM budget is derived (the slot budget
-    // and the profile prefill are filtered by the owned expert range).
+    // WZY_TP (TP2 T1): both cards run all 48 layers; experts split across the cards (EP2), attention
+    // duplicated.  Must be set BEFORE the VRAM budget is derived (the slot budget and the profile prefill
+    // are filtered by the owned expert set).
     if (tp_boot && nstages == 2) {
         stages[0].tp_on = true; stages[1].tp_on = true;
         stages[0].tp_eid_lo = 0;        stages[0].tp_eid_hi = NEXP / 2;
         stages[1].tp_eid_lo = NEXP / 2; stages[1].tp_eid_hi = NEXP;
+        // Balanced EP split (WZY_TP_BALANCED=1, default on): instead of the id halves [0,256)/[256,512), each
+        // expert's owning card comes from a per-layer table assigned by within-layer PROFILE RANK parity, so
+        // both cards' VRAM holds equally hot experts and the union is the globally hottest 2*cap of the layer.
+        static const bool tp_card0all = std::getenv("WZY_TP_CARD0ALL") != nullptr;
+        const bool tp_bal = !tp_card0all && (std::getenv("WZY_TP_BALANCED") == nullptr
+                                             || std::atoi(std::getenv("WZY_TP_BALANCED")) != 0);
+        if (tp_bal) {
+            stages[0].tp_owner_mode = true; stages[0].tp_card = 0;
+            stages[1].tp_owner_mode = true; stages[1].tp_card = 1;
+        }
         // Isolation test: WZY_TP_CARD0ALL=1 -> card0 owns EVERY expert, card1 owns none (its partial is the
         // shared-expert-free zero vector).  The all-reduced output must then equal the single-card result
         // bit for bit, i.e. the token stream must match the non-TP build exactly.
-        if (std::getenv("WZY_TP_CARD0ALL") != nullptr) {
+        if (tp_card0all) {
             stages[1].tp_eid_lo = NEXP; stages[1].tp_eid_hi = NEXP;
             std::fprintf(stderr, "[wzy-tp] CARD0ALL isolation mode: card0 owns all experts, card1 owns none%c", (char) 10);
+        } else if (tp_bal) {
+            std::fprintf(stderr, "[wzy-tp] TP2 on: balanced EP split by profile rank parity (card = rank & 1); attention duplicated%c", (char) 10);
         } else {
             std::fprintf(stderr, "[wzy-tp] TP2 on: card0 experts [0,%d), card1 experts [%d,%d); attention duplicated%c",
                          NEXP / 2, NEXP / 2, NEXP, (char) 10);
@@ -881,6 +893,33 @@ int main() {
             for (int e = 0; e < NEXP; ++e)
                 ranked.emplace_back(l, e);
         prior_ranked = ranked;
+        // WZY_TP (TP2 T1.5): balanced EP owner table -- owner[l*NEXP+e] = within-layer profile rank & 1.
+        // Both cards refuse the experts the other owns (zip slot) and the prefill only ever fills a card's
+        // own experts, so the two caches together hold the globally hottest 2*cap experts per layer.
+        std::vector<uint8_t> tp_owner_tbl;
+        if (tp_boot && nstages == 2 && (stages[0].tp_owner_mode || stages[1].tp_owner_mode)) {
+            tp_owner_tbl.assign((size_t) 48 * NEXP, 0);
+            std::vector<int> wr((size_t) 48 * NEXP, -1);
+            int wcnt[48] = {0};
+            for (const auto& pr : ranked) {
+                const int gk = pr.first * NEXP + pr.second;
+                if (wr[(size_t) gk] < 0) wr[(size_t) gk] = wcnt[pr.first]++;
+            }
+            for (int l = 0; l < 48; ++l)
+                for (int e = 0; e < NEXP; ++e) {
+                    const int gk = l * NEXP + e;
+                    const int r = (wr[(size_t) gk] < 0) ? 0 : wr[(size_t) gk];
+                    tp_owner_tbl[(size_t) gk] = (uint8_t) (r & 1);
+                }
+            for (int si = 0; si < nstages; ++si) {
+                StageGpu& stg = stages[si];
+                CHECK(cudaSetDevice(stg.dev));
+                if (stg.d_tp_owner == nullptr) CHECK(cudaMalloc(&stg.d_tp_owner, (size_t) 48 * NEXP));
+                CHECK(cudaMemcpyAsync(stg.d_tp_owner, tp_owner_tbl.data(), (size_t) 48 * NEXP,
+                                      cudaMemcpyHostToDevice, stg.stream));
+                CHECK(cudaStreamSynchronize(stg.stream));
+            }
+        }
         for (int si = 0; si < nstages; ++si) {
             StageGpu& stg = stages[si];
             CHECK(cudaSetDevice(stg.dev));
@@ -889,8 +928,13 @@ int main() {
                 if (filled >= stg.cap) break;
                 const int l = pr.first, e = pr.second;
                 if (l < stg.l_begin || l >= stg.l_end) continue;
-                if (stg.tp_on && (e < stg.tp_eid_lo || e >= stg.tp_eid_hi)) continue;   // TP2 EP2: own experts only
                 const int gkey = l * NEXP + e;
+                if (stg.tp_on) {   // TP2 EP2: own experts only (owner table, else the [lo,hi) range)
+                    const bool mine = stg.tp_owner_mode
+                        ? (tp_owner_tbl[(size_t) gkey] == (uint8_t) stg.tp_card)
+                        : (e >= stg.tp_eid_lo && e < stg.tp_eid_hi);
+                    if (!mine) continue;
+                }
                 if (stg.h_lut[gkey] >= 0) continue;
                 const int vslot = filled++;
                 stg.h_lut[gkey] = vslot;

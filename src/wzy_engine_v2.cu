@@ -777,6 +777,7 @@ int main() {
     // WZY_TP (TP2 T1): wire the cross-card peer plane (block buffers for the T0 probe, comb/flags for the
     // lockstep MoE all-reduce) and prove it before anything depends on it.  Off by default.
     if (tp_boot && nstages == 2) {
+        for (int si = 0; si < nstages; ++si) stages[si].alloc_cold_big();   // merged two-card pool job buffer
         stages[0].tp_peer_comb = stages[1].comb.p;
         stages[0].tp_peer_flag = stages[1].d_tp_flag;
         stages[0].tp_peer_ar_done = stages[1].d_tp_ar_done;

@@ -1171,39 +1171,45 @@ struct StageGpu {
                 service_one_cold_layer(l - 1, host_pack, cpu_pool, base_seq, T, false);
             }
             if (c.tp_ar) {   // TP2 lockstep (not during the warmup pass: that one uses the chunked path below)
-                // TP2 lockstep: serve own layer l, then the peer card's layer l.  BOTH loops block until the
-                // GPU has published ready_seq: a non-blocking own loop can leave the last layer unserved after
-                // the pass ends (the GPU then spins forever in wait_and_add_cold_out), and a lagging own loop
-                // also stalls the peer's all-reduce.  Blocking both makes each layer a clean two-card barrier.
-                while (self_l != nullptr && *self_l <= l) {
-                    const uint32_t want_s = base_seq + (uint32_t) (*self_l - l_begin) + 1u;
+                // TP2 lockstep: wait for BOTH cards' layer-l handshakes, then serve both in ONE CPU-pool job
+                // (one barrier, both cards' cold experts in parallel).  Blocking waits: a non-blocking own
+                // loop can leave the last layer unserved after the pass ends, and a lagging card stalls the
+                // peer's all-reduce.
+                const bool have_own = (self_l != nullptr && *self_l == l);
+                const bool have_peer = (peer_s0 != nullptr && peer_l0 != nullptr && *peer_l0 == l);
+                if (have_own) {
+                    const uint32_t want_s = base_seq + (uint32_t) (l - l_begin) + 1u;
                     uint64_t spins = 0;
                     const auto ts0 = std::chrono::steady_clock::now();
-                    while (h_cold_req[*self_l].ready_seq != want_s) {
+                    while (h_cold_req[l].ready_seq != want_s) {
                         _mm_pause();
                         if ((++spins & 0x0FFFFFFFull) == 0) {
                             const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - ts0).count();
-                            wzy_trace("[tp] STALL own layer=%d dev=%d want=%u el=%.1fs\n", *self_l, dev, (unsigned) want_s, el);
+                            wzy_trace("[tp] STALL own layer=%d dev=%d want=%u el=%.1fs\n", l, dev, (unsigned) want_s, el);
                             if (el > 45.0) { wzy_trace("[tp] FATAL own-layer stall >45s abort\n"); std::abort(); }
                         }
                     }
-                    service_one_cold_layer(*self_l, host_pack, cpu_pool, base_seq, T, false);
-                    ++(*self_l);
                 }
-                while (peer_s0 != nullptr && peer_l0 != nullptr && *peer_l0 <= l) {
-                    const uint32_t want0 = peer_base + (uint32_t) (*peer_l0 - peer_s0->l_begin) + 1u;
+                if (have_peer) {
+                    const uint32_t want0 = peer_base + (uint32_t) (l - peer_s0->l_begin) + 1u;
                     uint64_t spins = 0;
                     const auto ts0 = std::chrono::steady_clock::now();
-                    while (peer_s0->h_cold_req[*peer_l0].ready_seq != want0) {
+                    while (peer_s0->h_cold_req[l].ready_seq != want0) {
                         _mm_pause();
                         if ((++spins & 0x0FFFFFFFull) == 0) {
                             const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - ts0).count();
-                            wzy_trace("[tp] STALL peer layer=%d dev=%d want=%u el=%.1fs\n", *peer_l0, peer_s0->dev, (unsigned) want0, el);
+                            wzy_trace("[tp] STALL peer layer=%d dev=%d want=%u el=%.1fs\n", l, peer_s0->dev, (unsigned) want0, el);
                             if (el > 45.0) { wzy_trace("[tp] FATAL peer-layer stall >45s abort\n"); std::abort(); }
                         }
                     }
-                    peer_s0->service_one_cold_layer(*peer_l0, host_pack, cpu_pool, peer_base, T, false);
-                    ++(*peer_l0);
+                }
+                if (have_own && have_peer) {
+                    tp_service_layer_pair(l, peer_s0, host_pack, cpu_pool, base_seq, peer_base, T);
+                    *self_l = l + 1;
+                    *peer_l0 = l + 1;
+                } else {
+                    if (have_own) { service_one_cold_layer(l, host_pack, cpu_pool, base_seq, T, false); *self_l = l + 1; }
+                    if (have_peer) { peer_s0->service_one_cold_layer(l, host_pack, cpu_pool, peer_base, T, false); *peer_l0 = l + 1; }
                 }
                 return;
             }
@@ -1646,6 +1652,120 @@ struct StageGpu {
             _mm_sfence();
             std::atomic_thread_fence(std::memory_order_seq_cst);
             reqs[i]->cpu_done_seq = bases[i] + (uint32_t) (layers[i] - l_begin) + 1u;
+        }
+    }
+
+    // ---- WZY_TP (TP2): serve layer l for BOTH cards in ONE CPU-pool job -------------------------
+    // Same idea as service_cold_layer_batched: the AVX2 pool is one resource with a two-phase barrier per
+    // job, so two small jobs (own card, peer card) waste the barrier twice and leave most workers idle.
+    // Merging both cards' layer-l mailboxes into one ColdLayerReqBig gives one barrier and both cards' cold
+    // experts in parallel.  Bookkeeping (cold_freq / pending_promo / lookups) stays per owning stage.
+    void tp_account_served(const ColdLayerReq* req, int T) {
+        const int total_k = T * TOPK;
+        total_lookups += total_k;
+        int l_miss = 0;
+        if (req->n_cold > 0) {
+            for (int cg = 0; cg < req->n_cold; ++cg) {
+                const int cnt_cg = req->cold_cnt[cg];
+                l_miss += cnt_cg;
+                if (adapt_cap > 0 && !cold_freq.empty()) {
+                    const int gk = req->cold_gkey[cg];
+                    if (gk >= l_begin * NEXP && gk < l_end * NEXP) {
+                        // Only promote experts routed by confirmed token 0 or >=2 tokens in the window
+                        // (prevents rejected drafts from polluting VRAM!).
+                        const bool confirmed_use = (cnt_cg >= 2 || req->cold_tok[cg][0] == 0);
+                        const uint32_t f = confirmed_use ? (cold_freq[gk] += (uint32_t) cnt_cg) : cold_freq[gk];
+                        static const uint32_t env_min_f = std::getenv("WZY_PROMO_MIN_F")
+                            ? (uint32_t) std::max(1, std::atoi(std::getenv("WZY_PROMO_MIN_F"))) : 4u;
+                        if (confirmed_use && f >= env_min_f && h_lut[gk] < 0) pending_promo.push_back(gk);
+                    }
+                }
+            }
+        }
+        total_vram_hits += (total_k - l_miss);
+    }
+    void tp_service_layer_pair(int l, StageGpu* peer, const uint8_t* host_pack, CpuMoePool* cpu_pool,
+                               uint32_t base0, uint32_t base1, int T) {
+        if (cpu_pool == nullptr || cold_big_out == nullptr || peer == nullptr) return;
+        ColdLayerReq* reqs[2] = { h_cold_req + l, peer->h_cold_req + l };
+        float* outs[2] = { h_cold_out[l], peer->h_cold_out[l] };
+        const uint32_t want[2] = { base0 + (uint32_t) (l - l_begin) + 1u, base1 + (uint32_t) (l - peer->l_begin) + 1u };
+        const auto t_spin0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < 2; ++i) {
+            uint64_t spins = 0;
+            const auto t0 = std::chrono::steady_clock::now();
+            while (reqs[i]->ready_seq != want[i]) {
+                _mm_pause();
+                if ((++spins & 0x0FFFFFFFull) == 0) {
+                    const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                    wzy_trace("[tppair] STALL card=%d layer=%d ready=%u want=%u el=%.1fs\n",
+                              i, l, (unsigned) reqs[i]->ready_seq, (unsigned) want[i], el);
+                    if (el > 45.0) { wzy_trace("[tppair] FATAL stall >45s abort\n"); std::abort(); }
+                }
+            }
+        }
+        g_svc_spin_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_spin0).count();
+        _mm_lfence();
+        std::atomic_thread_fence(std::memory_order_acquire);
+
+        ColdLayerReqBig& B = cold_big;
+        const int off[2] = { 0, T };
+        B.n_cold = 0;
+        B.layer = l;
+        for (int i = 0; i < 2; ++i) {
+            const int Ti = reqs[i]->T;
+            if (Ti <= 0 || Ti > MAX_W) continue;
+            for (int t = 0; t < Ti; ++t) {
+                std::memcpy(B.xq_perm + (size_t) (off[i] + t) * NE, reqs[i]->xq_perm + (size_t) t * NE, (size_t) NE);
+                std::memcpy(B.xs16 + (size_t) (off[i] + t) * (NE / 16), reqs[i]->xs16 + (size_t) t * (NE / 16),
+                            (size_t) (NE / 16) * sizeof(float));
+            }
+            const int nc = reqs[i]->n_cold;
+            for (int cg = 0; cg < nc; ++cg) {
+                if (B.n_cold >= MAX_COLD_GROUPS) break;
+                const int g = B.n_cold++;
+                B.cold_gkey[g] = reqs[i]->cold_gkey[cg];
+                B.cold_cnt[g] = reqs[i]->cold_cnt[cg];
+                for (int j = 0; j < GRP_MAX; ++j) {
+                    B.cold_tok[g][j] = off[i] + reqs[i]->cold_tok[cg][j];
+                    B.cold_wt[g][j] = reqs[i]->cold_wt[cg][j];
+                }
+            }
+            if (i == 0) tp_account_served(reqs[0], T);
+            else peer->tp_account_served(reqs[1], T);
+        }
+        B.T = T + T;
+        // Canonical expert order (float addition is not associative; the pool accumulates in this order).
+        for (int i = 1; i < B.n_cold; ++i) {
+            const int kg = B.cold_gkey[i], kc = B.cold_cnt[i];
+            int kt[GRP_MAX]; float kw[GRP_MAX];
+            for (int m = 0; m < GRP_MAX; ++m) { kt[m] = B.cold_tok[i][m]; kw[m] = B.cold_wt[i][m]; }
+            int j = i - 1;
+            while (j >= 0 && B.cold_gkey[j] > kg) {
+                B.cold_gkey[j + 1] = B.cold_gkey[j];
+                B.cold_cnt[j + 1] = B.cold_cnt[j];
+                for (int m = 0; m < GRP_MAX; ++m) { B.cold_tok[j + 1][m] = B.cold_tok[j][m]; B.cold_wt[j + 1][m] = B.cold_wt[j][m]; }
+                --j;
+            }
+            B.cold_gkey[j + 1] = kg;
+            B.cold_cnt[j + 1] = kc;
+            for (int m = 0; m < GRP_MAX; ++m) { B.cold_tok[j + 1][m] = kt[m]; B.cold_wt[j + 1][m] = kw[m]; }
+        }
+        if (B.n_cold > 0) {
+            if (tier_on) tier_prepare(B.n_cold, B.cold_gkey, B.cold_blob);
+            const auto t_pool0 = std::chrono::steady_clock::now();
+            cpu_pool->run(reinterpret_cast<const ColdLayerReq*>(&B), host_pack, cold_big_out, B.xq_perm, B.xs16);
+            g_svc_pool_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pool0).count();
+            ++g_svc_calls;
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (reqs[i]->n_cold <= 0) continue;
+            const int Ti = reqs[i]->T;
+            for (int t = 0; t < Ti; ++t)
+                std::memcpy(outs[i] + (size_t) t * NE, cold_big_out + (size_t) (off[i] + t) * NE, (size_t) NE * sizeof(float));
+            _mm_sfence();
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            reqs[i]->cpu_done_seq = want[i];
         }
     }
 

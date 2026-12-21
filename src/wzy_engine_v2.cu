@@ -702,9 +702,14 @@ int main() {
 
     const int nstages = pp2 ? 2 : 1;
     std::vector<StageGpu> stages(nstages);
+    // WZY_TP (TP2 T0 probe): both cards hold every layer's dense weights (the compute split is T1+); this
+    // probe tells us whether the VRAM budget allows it at all: dense x2 + the same total expert slots.
+    const bool tp_boot = pp2 && std::getenv("WZY_TP") != nullptr;
     if (pp2) {
-        init_stage_weights_and_state(stages[0], 0, 0, split_layer, ctx_max, g, h_cos, h_sin);
-        init_stage_weights_and_state(stages[1], 1, split_layer, 48, ctx_max, g, h_cos, h_sin);
+        init_stage_weights_and_state(stages[0], 0, 0, tp_boot ? 48 : split_layer, ctx_max, g, h_cos, h_sin);
+        init_stage_weights_and_state(stages[1], 1, tp_boot ? 0 : split_layer, 48, ctx_max, g, h_cos, h_sin);
+        if (tp_boot)
+            std::fprintf(stderr, "[wzy-tp] both stages hold layers 0..48 (dense weights duplicated)%c", (char) 10);
     } else {
         init_stage_weights_and_state(stages[0], 0, 0, 48, ctx_max, g, h_cos, h_sin);
     }
@@ -723,6 +728,28 @@ int main() {
     }
 
     for (int si = 0; si < nstages; ++si) alloc_stage_expert_vram(stages[si]);
+    // WZY_TP (TP2 T0): wire the cross-card peer plane and prove it before anything depends on it.
+    // Off by default: without the env var nothing here runs and the binary behaves exactly as before.
+    if (std::getenv("WZY_TP") != nullptr && nstages == 2) {
+        // Chunked cold service inside each pass: 48 layers per stage overflow the launch queue if the host
+        // waits until the enqueue returns (deadlock), and per-layer inline service is 81 ms/window.
+        const int chunk = std::getenv("WZY_TP_CHUNK") ? std::max(2, std::atoi(std::getenv("WZY_TP_CHUNK"))) : 24;
+        for (auto& s : stages) s.tp_chunk = chunk;
+        // WZY_TP_SPLIT=1: expert-id split (card 0 owns the first half, card 1 the second).  T2 wires the kernels.
+        if (std::getenv("WZY_TP_SPLIT") != nullptr) {
+            stages[0].tp_eid_lo = 0;           stages[0].tp_eid_hi = NEXP / 2;
+            stages[1].tp_eid_lo = NEXP / 2;    stages[1].tp_eid_hi = NEXP;
+            std::fprintf(stderr, "[wzy-tp] expert split on: card0 owns [0,%d), card1 owns [%d,%d)%c", NEXP / 2,
+                         NEXP / 2, NEXP, (char) 10);
+        }
+        std::string tperr;
+        const bool w0 = stages[0].tp_wire_peer(&stages[1], tperr);
+        const bool w1 = stages[1].tp_wire_peer(&stages[0], tperr);
+        const bool st = w0 && w1 && stages[0].tp_selftest(4 * 2560, tperr);
+        std::fprintf(stderr, "[wzy-tp] peer plane %s, self-test %s%s%c", (w0 && w1) ? "wired" : "NOT wired",
+                     (w0 && w1) ? (st ? "OK" : "FAILED") : "skipped", tperr.empty() ? "" : " (see error)", (char) 10);
+        if (!tperr.empty()) std::fprintf(stderr, "[wzy-tp] %s%c", tperr.c_str(), (char) 10);
+    }
 
     // Map & UVA-register experts.bin (exact 256*PER = 675 MiB page-and-blob aligned chunks)
     const std::string exp_path = std::string(KD) + "/pack/experts.bin";

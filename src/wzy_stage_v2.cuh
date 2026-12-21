@@ -470,6 +470,12 @@ __global__ void dflash_feat_capture_kernel(const float* __restrict__ R, float* _
 struct StageGpu {
     int dev = 0;
     int l_begin = 0, l_end = 25;
+    // ---- WZY_TP (P4-T0, off by default): TP2 state; `tp_on` gates the compute split (T1+) ----
+    bool tp_on = false;                        // compute split active (false = exactly the pre-TP path)
+    const float* tp_peer_block = nullptr;      // peer card's `block` buffer as seen from this device
+    int tp_eid_lo = 0, tp_eid_hi = NEXP;       // experts [lo,hi) owned by this card (EP split, T2)
+    int tp_chunk = 0;                          // 0 = off; >0 = chunked cold-service depth (layers)
+    int tp_served = 0;                         // next layer the chunked service owes
     int ctx_max = MAX_CTX_256K;
     int n_qsa = 0, n_gdn = 0;
     cudaStream_t stream = nullptr;
@@ -645,6 +651,32 @@ struct StageGpu {
     }
 
     // Record forward pass for `T` tokens (`1 <= T <= MAX_W`).
+    // ---- WZY_TP (P4-T0, off by default): cross-card peer plane + chunked cold service ----
+    // Point this stage at the other stage's `block` buffer.  The engine enables peer access before
+    // this runs, so the peer pointer is usable from this device (measured 3.99 us per 40 KiB read).
+    bool tp_wire_peer(const StageGpu* peer, std::string& err) {
+        if (peer == nullptr) { err = "tp: no peer stage"; return false; }
+        if (block.p == nullptr || peer->block.p == nullptr) { err = "tp: block buffers not allocated yet"; return false; }
+        tp_peer_block = peer->block.p;
+        return true;
+    }
+    // Prove the peer plane before anything depends on it: pattern on both cards, sum on this one, check.
+    bool tp_selftest(int n, std::string& err) {
+        if (tp_peer_block == nullptr || block.p == nullptr) { err = "tp: selftest needs the wired peer"; return false; }
+        std::vector<float> a((size_t) n, 1.f), b((size_t) n, 2.f), out((size_t) n, 0.f);
+        CHECK(cudaSetDevice(dev));
+        CHECK(cudaMemcpy(block.p, a.data(), (size_t) n * 4, cudaMemcpyHostToDevice));
+        CHECK(cudaMemcpy((void*) tp_peer_block, b.data(), (size_t) n * 4, cudaMemcpyHostToDevice));   // NVLink write
+        tp_allreduce(block.p, block.p, tp_peer_block, n, stream);
+        CHECK(cudaStreamSynchronize(stream));
+        CHECK(cudaMemcpy(out.data(), block.p, (size_t) n * 4, cudaMemcpyDeviceToHost));
+        bool ok = out[0] == 3.f && out[n - 1] == 3.f && out[n / 2] == 3.f;
+        // leave both buffers clean: the compute path expects zeros there at boot
+        CHECK(cudaMemset(block.p, 0, (size_t) n * 4));
+        CHECK(cudaMemset((void*) tp_peer_block, 0, (size_t) n * 4));
+        if (!ok) err = "tp: peer all-reduce gave the wrong sum";
+        return ok;
+    }
     // When `save_snaps == true` (`T > 1` speculative verify), GDN & PLE states in global memory are NOT overwritten;
     // instead per-step snapshots [0..T-1] are written to `conv_snaps`, `ssm_snaps`, `ple_snaps` so `commit_window(acc)`
     // commits the exact accepted prefix in 0.1 ms!
@@ -656,6 +688,7 @@ struct StageGpu {
                         int* self_l = nullptr, const int* toks = nullptr, const int* h_pos_rows = nullptr,
                         const unsigned int* h_win_mask = nullptr, const int* h_par = nullptr) {
         CHECK(cudaSetDevice(dev));
+        tp_served = l_begin;   // WZY_TP: the chunked service owes every layer of this pass
         // WZY_LAYER_PROF=1: time one layer's phases with CUDA events (one-shot, then stays off).
         static const bool lp_on = std::getenv("WZY_LAYER_PROF") != nullptr;
         // DFlash2 feature tap: the ring is allocated in `alloc_stage_expert_vram` BEFORE the expert budget
@@ -935,6 +968,9 @@ struct StageGpu {
                 fused_gdn_step_norm_multi<<<VH, dim3(128, 4), 0, stream>>>(
                     ssm[l].p, convout.p, decay.p, bt.p, z.p, w.ssm_norm.p, EPS, on.p, GH, VH, T, s_snap, par_use);
                 dense_q8(w.wout, on.p, block.p, NE, GV, T);
+                // WZY_TP: wout is row-parallel (each card sums its half of GV), so the attention output is
+                // the sum of the two cards' partials.  One 40 KiB read over NVLink, measured at 4 us.
+                if (tp_on && tp_peer_block != nullptr) tp_allreduce(block.p, block.p, tp_peer_block, NE * T, stream);
             } else {
                 const int ql = w.qsa_local;
                 if (T > MAX_W) {
@@ -1000,6 +1036,9 @@ struct StageGpu {
                         qg.p, l_vkq, l_vks, l_vvq, l_vvs, l_hkq, l_hks, l_hvq, l_hvs, sel_ids, dpos, attn.p, KV_VRAM_RING, d_wmask);
                 }
                 dense_q8(w.wo, attn.p, block.p, NE, QD, T);
+                // WZY_TP: wo is row-parallel (each card sums its half of QD), so the attention output is
+                // the sum of the two cards' partials.  One 40 KiB read over NVLink, measured at 4 us.
+                if (tp_on && tp_peer_block != nullptr) tp_allreduce(block.p, block.p, tp_peer_block, NE * T, stream);
             }
 
     }
@@ -1096,7 +1135,11 @@ struct StageGpu {
             if (inline_service && use_cpu_pool && cold_inline && l > l_begin) {
                 service_one_cold_layer(l - 1, host_pack, cpu_pool, base_seq, T, false);
             }
-            if (peer_s0 != nullptr && peer_l0 != nullptr && use_cpu_pool) {
+            // WZY_TP chunked service: keep the enqueue at most `tp_chunk` layers deep, then let the host catch up
+            if (!inline_service && use_cpu_pool && tp_chunk > 0 && (l + 1 - tp_served) >= tp_chunk) {
+                for (; tp_served <= l; ++tp_served) service_one_cold_layer(tp_served, host_pack, cpu_pool, base_seq, T, false);
+            }
+            if (tp_chunk == 0 && peer_s0 != nullptr && peer_l0 != nullptr && use_cpu_pool) {
                 while (*peer_l0 < peer_s0->l_end) {
                     const uint32_t want0 = peer_base + (uint32_t) (*peer_l0 - peer_s0->l_begin) + 1u;
                     if (peer_s0->h_cold_req[*peer_l0].ready_seq != want0) break;
@@ -1104,7 +1147,7 @@ struct StageGpu {
                     ++(*peer_l0);
                 }
             }
-            if (self_l != nullptr && use_cpu_pool && (peer_s0 == nullptr || peer_l0 == nullptr || *peer_l0 >= peer_s0->l_end)) {
+            if (tp_chunk == 0 && self_l != nullptr && use_cpu_pool && (peer_s0 == nullptr || peer_l0 == nullptr || *peer_l0 >= peer_s0->l_end)) {
                 while (*self_l <= l) {
                     const uint32_t want_s = base_seq + (uint32_t) (*self_l - l_begin) + 1u;
                     if (h_cold_req[*self_l].ready_seq != want_s) break;
@@ -1152,6 +1195,9 @@ struct StageGpu {
                 if (want_top16) row_top16_multi_kernel<<<T, 512, 0, stream>>>(hlogits.p, NVOCAB, d_greedy_ids, d_top16_val, d_top16_id);
                 else row_argmax_multi_kernel<<<T, 1024, 0, stream>>>(hlogits.p, NVOCAB, d_greedy_ids);
             }
+        }
+        if (tp_chunk > 0 && use_cpu_pool) {   // WZY_TP: drain whatever the last chunk left owed
+            for (; tp_served < l_end; ++tp_served) service_one_cold_layer(tp_served, host_pack, cpu_pool, base_seq, T, false);
         }
         if (inline_service && use_cpu_pool && l_end > l_begin) {
             if (cold_inline) {
@@ -1532,6 +1578,7 @@ struct StageGpu {
     }
 
     void service_cold_layers(const uint8_t* host_pack, CpuMoePool* cpu_pool, uint32_t base_seq, int T, bool skip_compute = false, int start_l = -1) {
+        if (tp_chunk > 0) return;   // WZY_TP: record_forward already served every layer, chunk by chunk
         if (T > MAX_W || cpu_pool == nullptr || host_pack == nullptr) return;
         for (int l = (start_l >= l_begin ? start_l : l_begin); l < l_end; ++l) {
             service_one_cold_layer(l, host_pack, cpu_pool, base_seq, T, skip_compute);

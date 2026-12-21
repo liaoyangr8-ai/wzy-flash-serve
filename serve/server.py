@@ -14,7 +14,6 @@ import time
 import urllib.parse
 import hashlib
 import uuid
-from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -261,7 +260,8 @@ class EngineSupervisor:
 
     def save_config(self):
         try:
-            Path(self.config_path).write_text(json.dumps(self.cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+            with open(self.config_path, "w", encoding="utf-8") as f:
+                json.dump(self.cfg, f, indent=2, ensure_ascii=False)
         except Exception as e:
             self._log(f"[wzy-serve] warning: save_config failed: {e}")
 
@@ -763,8 +763,11 @@ class EngineSupervisor:
             req_obj["emb_starts"] = params.get("emb_starts") or []
             req_obj["emb_counts"] = params.get("emb_counts") or []
         payload = json.dumps(req_obj, separators=(",", ":")) + "\n"
+        # Cold start must NOT happen under self.lock: ensure_alive() waits on _ready_ev and the boot
+        # worker's first statement takes self.lock, so a request that started a stopped engine used to
+        # deadlock here (the launcher sat at pct 8 forever).  Start first, serialise afterwards.
+        self.ensure_alive()
         with self.lock:
-            self.ensure_alive()
             self.busy = True
             t_start = time.time()
             self._tok_times.clear()

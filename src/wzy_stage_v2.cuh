@@ -3,6 +3,7 @@
 #include "wzy_qsa_256k.cuh"
 #include "wzy_qsa_wmma.cuh"
 #include "wzy_cpu_moe.cuh"
+#include "kernel_registry.cuh"   // P3: RfCtx + phase map for record_forward
 #include <cublas_v2.h>
 static constexpr int MAX_BATCH = 256; // chunked Tensor-Core prefill batch size!
 #include <algorithm>
@@ -758,11 +759,88 @@ struct StageGpu {
             CHECK(cudaMemcpyAsync(d_ple_emb.p, h_ple, (size_t) T * NE * 4, cudaMemcpyHostToDevice, stream));
         }
 
-        const float* pending_bo = nullptr;
-        const float* pending_inj = nullptr;
+        RfCtx c;
+        c.T = T;
+        c.save_snaps = save_snaps;
+        c.snap_offset = snap_offset;
+        c.h_pos = h_pos;
+        c.rope_pos = rope_pos;
+        c.d_wmask = d_wmask;
+        c.par_use = par_use;
+        c.use_cpu_pool = use_cpu_pool;
+        c.host_pack = host_pack;
+        c.cpu_pool = cpu_pool;
+        c.base_seq = base_seq;
+        c.cold_inline = cold_inline;
+        c.inline_service = inline_service;
+        c.peer_s0 = peer_s0;
+        c.peer_base = peer_base;
+        c.peer_l0 = peer_l0;
+        c.self_l = self_l;
+        c.run_head = run_head;
+        c.want_top16 = want_top16;
 
+        // P3: the layer loop is five named phases (kernel_registry.cuh). Every phase body is the
+        // pre-split inline code, verbatim; stream order is the contract -- do not reorder.
         for (int l = l_begin; l < l_end; ++l) {
-            LayerW& w = L[l];
+            rf_ple_layer(l, c);
+            rf_attention_half(l, c, LP);
+            rf_ffn_half(l, c, LP);
+            if (lp_here && l == l_begin) {
+                LP(4, l);
+                lp_T = T;
+                lp_pending = true;      // computed on the next call: syncing here would deadlock (GPU waits for CPU cold experts)
+            }
+            c.pending_bo = comb.p;
+            c.pending_inj = inject.p;
+            dflash_pend_layer = l;
+            rf_service_step(l, c);
+        }
+        rf_tail(c);
+
+        if (capturing) {
+            cudaGraph_t g = nullptr;
+            CHECK(cudaStreamEndCapture(stream, &g));
+            size_t nn = 0;
+            cudaGraphGetNodes(g, nullptr, &nn);
+            cudaGraphExec_t ex = nullptr;
+            cudaError_t ie = cudaGraphInstantiate(&ex, g, 0);
+            if (ie == cudaSuccess) {
+                gex.push_back({gk, ex});
+                std::fprintf(stderr, "[GRAPH] shape=%llx nodes=%zu instantiated%c",
+                             (unsigned long long) gk, nn, (char) 10);
+                cudaGraphDestroy(g);
+                CHECK(cudaGraphLaunch(ex, stream));   // the capture window must still execute
+            } else {
+                gex.push_back({gk, nullptr});   // never retry this shape
+                cudaGraphDestroy(g);
+                size_t fr = 0, tt = 0;
+                cudaMemGetInfo(&fr, &tt);
+                std::fprintf(stderr, "[GRAPH] shape=%llx nodes=%zu instantiate FAILED (%s) free=%.1f MiB -- enqueue fallback%c",
+                             (unsigned long long) gk, nn, cudaGetErrorString(ie), (double) fr / 1048576.0, (char) 10);
+                // The captured call never executed (d_epoch NOT bumped) but already advanced the host
+                // bookkeeping: undo it and re-run the body once, landing on the plain-enqueue path.
+                seq_base = seq_base0;
+                cold_seq = seq_base0;
+                record_forward(h_pos, h_emb, h_ple, T, run_head, save_snaps, host_pack, cpu_pool,
+                               want_top16, snap_offset, inline_service, peer_s0, peer_base, peer_l0,
+                               self_l, toks);
+                return;
+            }
+        }
+    }
+    // ---- P3 phases of record_forward (map: kernel_registry.cuh) --------------------------------
+    // Each body is the pre-split inline code verbatim; the aliases below re-create the original
+    // local names from RfCtx so every launch keeps identical arguments and stream order.
+
+    void rf_ple_layer(int l, RfCtx& c) {
+        const int T = c.T;
+        const bool save_snaps = c.save_snaps;
+        const int snap_offset = c.snap_offset;
+        const int* h_pos = c.h_pos;
+        const int* par_use = c.par_use;
+        const float*& pending_bo = c.pending_bo;
+        const float*& pending_inj = c.pending_inj;
             if (l == 1 && has_ple) {
                 if (pending_bo) {
                     gr_write_multi<<<dim3(80, T), 256, 0, stream>>>(R.p, pending_bo, pending_inj, NE, HC);
@@ -787,6 +865,21 @@ struct StageGpu {
                 }
             }
 
+    }
+
+    template <class LPF>
+    void rf_attention_half(int l, RfCtx& c, LPF&& LP) {
+        LayerW& w = L[l];
+        const int T = c.T;
+        const bool save_snaps = c.save_snaps;
+        const int snap_offset = c.snap_offset;
+        const int* h_pos = c.h_pos;
+        const int* rope_pos = c.rope_pos;
+        const unsigned int* d_wmask = c.d_wmask;
+        const int* par_use = c.par_use;
+        const float* pending_bo = c.pending_bo;
+        const float* pending_inj = c.pending_inj;
+        static const bool dflash_on = std::getenv("WZY_DFLASH_CAP") != nullptr || std::getenv("WZY_DFLASH") != nullptr;
             // Attention half: fold previous layer's FFN gr_write straight into this gr_read!
             LP(0, l);
             gr_read_fused(w.hc_norm[0], w.hc_down[0], w.hc_up[0], w.hc_inj[0], pending_bo, pending_inj, mixed, inject, T);
@@ -889,6 +982,14 @@ struct StageGpu {
                 dense_q8(w.wo, attn.p, block.p, NE, QD, T);
             }
 
+    }
+
+    template <class LPF>
+    void rf_ffn_half(int l, RfCtx& c, LPF&& LP) {
+        LayerW& w = L[l];
+        const int T = c.T;
+        const uint8_t* host_pack = c.host_pack;
+        CpuMoePool* cpu_pool = c.cpu_pool;
             // FFN half: fold Attention's gr_write straight into FFN's gr_read!
             // Note: `inject` holds Attention's inject; save to `ple_q` (unused scratch) or write before overwriting `inject`
             LP(2, l);
@@ -958,14 +1059,20 @@ struct StageGpu {
                 dbg_probe_layer<<<1, 1, 0, stream>>>((const int*) sids.p, comb.p, TOPK, NE,
                                                     d_dbg_sel + (size_t) (l - l_begin) * DBG_SEL_STRIDE);
             }
-            if (lp_here && l == l_begin) {
-                LP(4, l);
-                lp_T = T;
-                lp_pending = true;      // computed on the next call: syncing here would deadlock (GPU waits for CPU cold experts)
-            }
-            pending_bo = comb.p;
-            pending_inj = inject.p;
-            dflash_pend_layer = l;
+    }
+
+    void rf_service_step(int l, RfCtx& c) {
+        const int T = c.T;
+        const bool inline_service = c.inline_service;
+        const bool use_cpu_pool = c.use_cpu_pool;
+        const bool cold_inline = c.cold_inline;
+        const uint32_t base_seq = c.base_seq;
+        const uint8_t* host_pack = c.host_pack;
+        CpuMoePool* cpu_pool = c.cpu_pool;
+        StageGpu* peer_s0 = c.peer_s0;
+        const uint32_t peer_base = c.peer_base;
+        int* peer_l0 = c.peer_l0;
+        int* self_l = c.self_l;
             if (inline_service && use_cpu_pool && cold_inline && l > l_begin) {
                 service_one_cold_layer(l - 1, host_pack, cpu_pool, base_seq, T, false);
             }
@@ -985,8 +1092,20 @@ struct StageGpu {
                     ++(*self_l);
                 }
             }
-        }
+    }
 
+    void rf_tail(RfCtx& c) {
+        const int T = c.T;
+        const bool use_cpu_pool = c.use_cpu_pool;
+        const bool run_head = c.run_head;
+        const bool want_top16 = c.want_top16;
+        const bool inline_service = c.inline_service;
+        const bool cold_inline = c.cold_inline;
+        const uint8_t* host_pack = c.host_pack;
+        CpuMoePool* cpu_pool = c.cpu_pool;
+        const uint32_t base_seq = c.base_seq;
+        const float*& pending_bo = c.pending_bo;
+        const float*& pending_inj = c.pending_inj;
         // Stage A: arm the NEXT window's handshake epoch. Stream-ordered after every handshake kernel of
         // this window, so their ids are already fixed; the value advances exactly like the old
         // per-layer `++cold_seq` (one window's worth of layer ids, cold-branch windows only).
@@ -1025,38 +1144,7 @@ struct StageGpu {
             }
         }
 
-        if (capturing) {
-            cudaGraph_t g = nullptr;
-            CHECK(cudaStreamEndCapture(stream, &g));
-            size_t nn = 0;
-            cudaGraphGetNodes(g, nullptr, &nn);
-            cudaGraphExec_t ex = nullptr;
-            cudaError_t ie = cudaGraphInstantiate(&ex, g, 0);
-            if (ie == cudaSuccess) {
-                gex.push_back({gk, ex});
-                std::fprintf(stderr, "[GRAPH] shape=%llx nodes=%zu instantiated%c",
-                             (unsigned long long) gk, nn, (char) 10);
-                cudaGraphDestroy(g);
-                CHECK(cudaGraphLaunch(ex, stream));   // the capture window must still execute
-            } else {
-                gex.push_back({gk, nullptr});   // never retry this shape
-                cudaGraphDestroy(g);
-                size_t fr = 0, tt = 0;
-                cudaMemGetInfo(&fr, &tt);
-                std::fprintf(stderr, "[GRAPH] shape=%llx nodes=%zu instantiate FAILED (%s) free=%.1f MiB -- enqueue fallback%c",
-                             (unsigned long long) gk, nn, cudaGetErrorString(ie), (double) fr / 1048576.0, (char) 10);
-                // The captured call never executed (d_epoch NOT bumped) but already advanced the host
-                // bookkeeping: undo it and re-run the body once, landing on the plain-enqueue path.
-                seq_base = seq_base0;
-                cold_seq = seq_base0;
-                record_forward(h_pos, h_emb, h_ple, T, run_head, save_snaps, host_pack, cpu_pool,
-                               want_top16, snap_offset, inline_service, peer_s0, peer_base, peer_l0,
-                               self_l, toks);
-                return;
-            }
-        }
     }
-
 
     static inline long long g_dbg_miss = 0, g_dbg_grp = 0;
     static inline double g_svc_spin_ms = 0.0;

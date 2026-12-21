@@ -829,6 +829,8 @@ int main() {
             std::fprintf(stderr, "[wzy-v2] GPU%d prefilled %d VRAM expert slots (profile=%s)\n", stg.dev, filled, prof_path.c_str());
         }
     }
+    // P4b: three-tier residency manager (WZY_COLD_TIER=1; default off = no-op).
+    for (int si = 0; si < nstages; ++si) stages[si].tier_init(host_pack, exp_path.c_str());
     std::vector<PrefillStageCtx> pf_ctx(nstages);
     for (int si = 0; si < nstages; ++si) pf_ctx[si].init(stages[si]);
 
@@ -2937,5 +2939,12 @@ int main() {
     }
     s1_stop.store(true, std::memory_order_release);
     if (s1_enq_worker.joinable()) s1_enq_worker.join();
+    for (const auto& stg : stages) {
+        if (stg.tier_on)
+            std::fprintf(stderr, "[tier] dev=%d loads=%lld evicts=%lld fastpaths=%lld vram=%d pool=%d disk=%d%c",
+                         stg.dev, stg.tier_loads, stg.tier_evicts, stg.tier_fastpaths,
+                         stg.tier_res.count(wzy_tier::T_VRAM), stg.tier_res.count(wzy_tier::T_POOL),
+                         stg.tier_res.count(wzy_tier::T_DISK), (char) 10);
+    }
     return 0;
 }

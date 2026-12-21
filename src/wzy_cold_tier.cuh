@@ -77,10 +77,22 @@ struct ColdResTable {
         clock[gkey] = 0;
     }
 
-    // Page-in completed (caller read the bytes via the pack pointer): T_DISK -> T_POOL.
+    // Page-in completed (caller read the bytes into a swap-pool slot): T_DISK -> T_POOL.
     void page_in(int gkey) {
         res[gkey] = T_POOL;
         touch(gkey);
+    }
+
+    // Tier 0 transitions driven by StageGpu::promote_cold (adapt-ring promotion / eviction).
+    void promote_to_vram(int gkey) {
+        res[gkey] = T_VRAM;
+        touch(gkey);
+    }
+    // A ring occupant was evicted: the expert drops back to the cold set. The caller picks the target
+    // tier (T_DISK for disk-designated experts, T_POOL for pack-resident ones).
+    void demote_to(int gkey, uint8_t st) {
+        res[gkey] = st;
+        clock[gkey] = 0;
     }
 
     int count(uint8_t state) const {

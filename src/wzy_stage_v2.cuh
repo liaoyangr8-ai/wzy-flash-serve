@@ -4,7 +4,9 @@
 #include "wzy_qsa_wmma.cuh"
 #include "wzy_cpu_moe.cuh"
 #include "kernel_registry.cuh"   // P3: RfCtx + phase map for record_forward
+#include "wzy_cold_tier.cuh"     // P4b: three-tier expert residency (ColdResTable / PtrView / LruPicker)
 #include <cublas_v2.h>
+#include <cerrno>
 static constexpr int MAX_BATCH = 256; // chunked Tensor-Core prefill batch size!
 #include <algorithm>
 #include <chrono>
@@ -550,6 +552,21 @@ struct StageGpu {
     std::vector<int> h_lut, ring_owner;
     std::vector<uint32_t> cold_freq;
     std::vector<int> pending_promo;
+    // ---- P4b: three-tier expert residency (WZY_COLD_TIER=1; default off = zero behavior change) ----
+    // T_VRAM = in an adapt/static VRAM slot (h_lut >= 0), T_POOL = resident in the pinned host pack,
+    // T_DISK = designated disk-tier experts (WZY_TIER_DISK), paged into a swap-pool slot by pread().
+    // tier_prepare() implements the same-layer pin iron rule via LruPicker (pins = current request).
+    bool tier_on = false;
+    wzy_tier::ColdResTable tier_res;             // tri-state per gkey + LRU clock
+    wzy_tier::PtrView tier_ptr;                  // per-gkey host blob address (host_pack + gkey*PER)
+    int tier_fd = -1;                            // experts.bin fd for tier-2 page-in
+    int tier_pool_slots = 0;                     // swap-pool slot count (RAM tier for disk experts)
+    uint8_t* tier_stage = nullptr;               // [tier_pool_slots * PER], 4096-aligned
+    std::vector<int> tier_slot_owner;            // swap-pool slot -> gkey, or -1
+    std::vector<int> tier_slot_of;               // gkey -> swap-pool slot, or -1
+    std::vector<uint8_t> tier_disk_designated;   // 1 = home tier is disk (demote target)
+    std::string tier_path;
+    long long tier_loads = 0, tier_evicts = 0, tier_fastpaths = 0;
     int *dpos = nullptr, *dpos_rows = nullptr, *dmisses = nullptr, *d_hits = nullptr, *dslots = nullptr, *mkey = nullptr;
     unsigned int* d_win_mask = nullptr;   // tree verify: per-query-row ancestor bitmask (MAX_W words)
     int* d_par = nullptr;                 // tree verify: per-row parent node (MAX_W ints, -1 = window root)
@@ -679,7 +696,10 @@ struct StageGpu {
                                       ? std::atoi(std::getenv("WZY_COLD_INLINE")) != 0 : true;
         // ---- CUDA graph replay (WZY_GRAPH_STAGE0, README 7.15) -------------------------------
         const uint32_t seq_base0 = seq_base;   // restored if instantiate fails (see capture close)
-        static const bool graph_on = std::getenv("WZY_GRAPH_STAGE0") != nullptr;
+        static const bool graph_on = []() {
+            const char* g = std::getenv("WZY_GRAPH_STAGE0");
+            return g != nullptr && std::atoi(g) != 0;   // "0" explicitly disables (README 7.15 A/B switch)
+        }();
         auto& gex = (graph_execs_cur != nullptr) ? *graph_execs_cur : graph_execs;
         // Each 806-node exec costs tens of MiB of VRAM (see [GRAPH] diagnostics), and the warmup runs
         // wide shapes that decode never produces -- gate capture to the widths decode actually hits.
@@ -1150,6 +1170,153 @@ struct StageGpu {
     static inline double g_svc_spin_ms = 0.0;
     static inline double g_svc_pool_ms = 0.0;
     static inline int g_svc_calls = 0;
+
+    // ---- P4b: three-tier expert residency (WZY_COLD_TIER, default off = zero behavior change) ----
+    //   T_VRAM : h_lut[gkey] >= 0 (static_cap + adapt ring)             -- GPU compute
+    //   T_POOL : pinned host pack (host_pack + gkey*PER)                -- CPU pool compute
+    //   T_DISK : designated cold-tail experts (WZY_TIER_DISK=N); paged in by pread() into a
+    //            swap-pool slot (tier_stage), LRU-evicted under the same-layer pin iron rule.
+    bool tier_init(const uint8_t* host_pack_raw, const char* exp_bin_path) {
+        const char* e = std::getenv("WZY_COLD_TIER");
+        tier_on = (e != nullptr && std::atoi(e) != 0);
+        if (!tier_on) return false;
+        const int maxg = wzy_tier::kMaxGKeys;
+        std::vector<int> lut((size_t) maxg, -1);
+        const int ng = (int) h_lut.size();
+        for (int g = 0; g < maxg && g < ng; ++g) lut[(size_t) g] = h_lut[(size_t) g];
+        tier_res.init_from_lut(lut.data(), maxg);
+        tier_ptr.pack_base = host_pack_raw;
+        tier_path = exp_bin_path ? exp_bin_path : "";
+        tier_pool_slots = std::getenv("WZY_TIER_POOL_SLOTS")
+                            ? std::max(1, std::min(256, std::atoi(std::getenv("WZY_TIER_POOL_SLOTS")))) : 64;
+        tier_slot_owner.assign((size_t) tier_pool_slots, -1);
+        tier_slot_of.assign((size_t) maxg, -1);
+        tier_disk_designated.assign((size_t) maxg, 0);
+        const int n_disk = std::getenv("WZY_TIER_DISK") ? std::max(0, std::atoi(std::getenv("WZY_TIER_DISK"))) : 0;
+        if (n_disk > 0) {
+            // Only open the experts.bin fd when the disk tier is actually requested.
+            if (tier_fd < 0 && !tier_path.empty()) tier_fd = ::open(tier_path.c_str(), O_RDONLY);
+            int marked = 0;
+            for (int g = maxg - 1; g >= 0 && marked < n_disk; --g) {
+                if (g < l_begin * NEXP || g >= l_end * NEXP) continue;
+                if (tier_res.get(g) != wzy_tier::T_POOL) continue;   // skip VRAM experts
+                tier_res.evict(g);                                   // T_POOL -> T_DISK
+                tier_disk_designated[(size_t) g] = 1;
+                ++marked;
+            }
+            if (tier_stage == nullptr) {
+                const size_t need = (size_t) tier_pool_slots * PER;
+                if (posix_memalign((void**) &tier_stage, 4096, need) != 0) tier_stage = nullptr;
+            }
+            if (tier_stage == nullptr || tier_fd < 0) {
+                std::fprintf(stderr, "[tier] stage %d: disk tier unavailable (stage=%p fd=%d) -- disabled%c",
+                             dev, (void*) tier_stage, tier_fd, (char) 10);
+                tier_on = false;
+                return false;
+            }
+        }
+        std::fprintf(stderr, "[tier] dev=%d WZY_COLD_TIER on: gkeys=%d vram=%d pool=%d disk=%d pool_slots=%d%c",
+                     dev, maxg, tier_res.count(wzy_tier::T_VRAM), tier_res.count(wzy_tier::T_POOL),
+                     tier_res.count(wzy_tier::T_DISK), tier_pool_slots, (char) 10);
+        return true;
+    }
+    // Free the swap-pool slot owned by gk (if any).
+    void tier_release_slot(int gk) {
+        if (gk < 0 || gk >= (int) tier_slot_of.size()) return;
+        const int s = tier_slot_of[(size_t) gk];
+        if (s >= 0) { tier_slot_owner[(size_t) s] = -1; tier_slot_of[(size_t) gk] = -1; }
+    }
+    // Adapt-ring promotion (promote_cold): cold expert becomes VRAM-hot; its pool slot is freed.
+    void tier_promote(int gk) {
+        if (!tier_on || gk < 0 || gk >= wzy_tier::kMaxGKeys) return;
+        tier_release_slot(gk);
+        tier_res.promote_to_vram(gk);
+    }
+    // Adapt-ring eviction: VRAM-hot expert drops back to its home cold tier.
+    void tier_demote(int gk) {
+        if (!tier_on || gk < 0 || gk >= wzy_tier::kMaxGKeys) return;
+        const bool was_disk = gk < (int) tier_disk_designated.size() && tier_disk_designated[(size_t) gk];
+        tier_res.demote_to(gk, was_disk ? wzy_tier::T_DISK : wzy_tier::T_POOL);
+        tier_release_slot(gk);
+    }
+    // Resolve one cold request's blob pointers before cpu_pool->run():
+    //   swap-pool resident -> tier_stage + slot*PER; pack resident -> tier_ptr.blob(gkey) (= host_pack
+    //   + gkey*PER); disk miss -> pread() into a free/LRU swap-pool slot, then the slot address.
+    // Same-layer pin iron rule: every gkey of this request (plus fresh page-ins) is pinned, so the
+    // LRU victim is never an expert this layer is about to compute. Any read failure falls back to
+    // the pack address (bytes are identical), so correctness never depends on the disk path.
+    void tier_prepare(int n, const int* gkeys, const uint8_t** blobs) {
+        if (n > MAX_COLD_GROUPS) n = MAX_COLD_GROUPS;
+        for (int i = 0; i < n; ++i) blobs[i] = nullptr;
+        if (!tier_on) return;
+        int pins[MAX_COLD_GROUPS];
+        int n_pins = 0;
+        int miss_i[MAX_COLD_GROUPS];
+        int n_miss = 0;
+        for (int i = 0; i < n; ++i) {
+            const int gk = gkeys[i];
+            if (gk < 0 || gk >= wzy_tier::kMaxGKeys) continue;
+            if (n_pins < MAX_COLD_GROUPS) pins[n_pins++] = gk;
+            const int s = tier_slot_of[(size_t) gk];
+            if (s >= 0) {
+                blobs[i] = tier_stage + (size_t) s * PER;
+                tier_res.touch(gk);
+            } else if (tier_res.get(gk) == wzy_tier::T_DISK) {
+                miss_i[n_miss++] = i;
+            } else {
+                blobs[i] = tier_ptr.blob(gk);   // pack-resident (also safe for unexpected VRAM gkeys)
+                tier_res.touch(gk);
+            }
+        }
+        if (n_miss == 0) { ++tier_fastpaths; return; }   // zero-wakeup fast path: no disk, no eviction
+        int cand[256];   // tier_pool_slots <= 256 (clamped in tier_init), so every slot owner is a candidate
+        int n_cand = 0;
+        for (int s = 0; s < tier_pool_slots && n_cand < 256; ++s)
+            if (tier_slot_owner[(size_t) s] >= 0) cand[n_cand++] = tier_slot_owner[(size_t) s];
+        for (int m = 0; m < n_miss; ++m) {
+            const int i = miss_i[m];
+            const int gk = gkeys[i];
+            const int already = tier_slot_of[(size_t) gk];
+            if (already >= 0) {   // duplicate gkey earlier in this same request: reuse its slot
+                blobs[i] = tier_stage + (size_t) already * PER;
+                tier_res.touch(gk);
+                continue;
+            }
+            int s = -1;
+            for (int k = 0; k < tier_pool_slots; ++k)
+                if (tier_slot_owner[(size_t) k] < 0) { s = k; break; }
+            if (s < 0) {
+                int v = -1;
+                if (wzy_tier::LruPicker::pick(tier_res, cand, n_cand, pins, n_pins, nullptr, 0, 1, &v) > 0) {
+                    s = tier_slot_of[(size_t) v];
+                    tier_res.evict(v);
+                    tier_slot_of[(size_t) v] = -1;
+                    tier_slot_owner[(size_t) s] = -1;   // release the slot right away: a failed pread below must not leave the evicted gkey as its owner
+                    for (int k = 0; k < n_cand; ++k) if (cand[k] == v) { cand[k] = cand[n_cand - 1]; --n_cand; break; }
+                    ++tier_evicts;
+                }
+            }
+            if (s < 0) { blobs[i] = tier_ptr.blob(gk); continue; }   // all slots pinned: pack fallback
+            uint8_t* dst = tier_stage + (size_t) s * PER;
+            const off_t off = (off_t) gk * (off_t) PER;
+            size_t got = 0;
+            while (got < PER) {
+                const ssize_t r = ::pread(tier_fd, dst + got, PER - got, off + (off_t) got);
+                if (r < 0) { if (errno == EINTR) continue; break; }
+                if (r == 0) break;
+                got += (size_t) r;
+            }
+            if (got != PER) { blobs[i] = tier_ptr.blob(gk); continue; }  // read failed: pack fallback
+            tier_slot_owner[(size_t) s] = gk;
+            tier_slot_of[(size_t) gk] = s;
+            tier_res.page_in(gk);
+            blobs[i] = dst;
+            if (n_pins < MAX_COLD_GROUPS) pins[n_pins++] = gk;   // freshly paged-in: pinned this layer
+            if (n_cand < 256) cand[n_cand++] = gk;
+            ++tier_loads;
+        }
+    }
+
     void service_one_cold_layer(int l, const uint8_t* host_pack, CpuMoePool* cpu_pool, uint32_t base_seq, int T, bool skip_compute = false) {
         const int total_k = T * TOPK;
         const uint32_t seq = base_seq + (uint32_t) (l - l_begin) + 1u;
@@ -1232,6 +1399,7 @@ struct StageGpu {
                     for (int m = 0; m < GRP_MAX; ++m) { req->cold_tok[j + 1][m] = kt[m]; req->cold_wt[j + 1][m] = kw[m]; }
                 }
             }
+            if (tier_on) tier_prepare(req->n_cold, req->cold_gkey, req->cold_blob);
             const auto t_pool0 = std::chrono::steady_clock::now();
             cpu_pool->run(req, host_pack, h_cold_out[l]);
             g_svc_pool_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pool0).count();
@@ -1344,8 +1512,11 @@ struct StageGpu {
             for (int m = 0; m < GRP_MAX; ++m) { B.cold_tok[j + 1][m] = kt[m]; B.cold_wt[j + 1][m] = kw[m]; }
         }
         if (B.n_cold > 0) {
+            if (tier_on) tier_prepare(B.n_cold, B.cold_gkey, B.cold_blob);
             const auto t_pool0 = std::chrono::steady_clock::now();
-            cpu_pool->run(reinterpret_cast<const ColdLayerReq*>(&B), host_pack, cold_big_out);
+            // xq/xs are passed explicitly: ColdLayerReqBig's staging arrays are a different size, so the
+            // ColdLayerReq* cast cannot see its xs16 at the right offset (P4b fix for the batch path).
+            cpu_pool->run(reinterpret_cast<const ColdLayerReq*>(&B), host_pack, cold_big_out, B.xq_perm, B.xs16);
             g_svc_pool_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pool0).count();
             ++g_svc_calls;
         }
@@ -1474,6 +1645,7 @@ struct StageGpu {
                     h_lut[old_k] = -1;
                     if (h_lut_pinned) h_lut_pinned[old_k] = -1;
                     CHECK(cudaMemcpyAsync(d_lut + old_k, &h_lut[old_k], 4, cudaMemcpyHostToDevice, stream));
+                    if (tier_on) tier_demote(old_k);
                 }
                 CHECK(cudaMemcpyAsync(xblobs + (size_t) vslot * PER,
                                       host_pack_raw + (size_t) gkey * PER,
@@ -1484,6 +1656,7 @@ struct StageGpu {
                 CHECK(cudaMemcpyAsync(d_lut + gkey, &h_lut[gkey], 4, cudaMemcpyHostToDevice, stream));
                 if (h_adapt_ref) h_adapt_ref[r] = 1;
                 cold_freq[gkey] = 0;
+                if (tier_on) tier_promote(gkey);
                 ++promoted;
                 ++total_promotions;
             }

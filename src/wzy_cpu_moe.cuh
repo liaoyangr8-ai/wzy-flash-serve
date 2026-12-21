@@ -23,16 +23,21 @@ struct alignas(64) ColdLayerReq {
     int cold_cnt[MAX_COLD_GROUPS];
     int cold_tok[MAX_COLD_GROUPS][GRP_MAX];
     float cold_wt[MAX_COLD_GROUPS][GRP_MAX];
+    // P4b: optional per-group blob pointer (three-tier residency: nullptr = cur_pack + gkey*PER, else a
+    // swap-pool staging blob filled by StageGpu::tier_prepare). Host-written before cpu_pool->run; the
+    // device kernel never touches it. Same offset in ColdLayerReqBig so the run() cast stays valid.
+    const uint8_t* cold_blob[MAX_COLD_GROUPS];
     // Pre-permuted xq16: within each 64-byte block, sub-blocks [s0, s1, s2, s3] are stored as [s0, s2, s1, s3]
     // so AVX2 256-bit loads match `_mm256_unpacklo/hi_epi64` with ZERO permutes in the inner loop!
     alignas(64) signed char xq_perm[MAX_W * NE];
     alignas(64) float xs16[MAX_W * (NE / 16)];
 };
 
-// Multi-session variant of ColdLayerReq. The prefix (handshake + cold group list) is byte-identical,
-// but the activation staging area holds `WZY_COLD_MAX_SESS * MAX_W` rows, so ONE pool job can serve
-// every resident session's layer at once. Cast to `const ColdLayerReq*` for CpuMoePool::run -- the
-// offsets of `xq_perm` / `xs16` are the same, only the row capacity differs.
+// Multi-session variant of ColdLayerReq. The prefix (handshake + cold group list + cold_blob) is
+// byte-identical, but the activation staging area holds `WZY_COLD_MAX_SESS * MAX_W` rows, so ONE pool
+// job can serve every resident session's layer at once. Cast to `const ColdLayerReq*` for
+// CpuMoePool::run -- the prefix fields and `cold_blob` keep the same offsets, but xq_perm/xs16 do NOT
+// (their sizes differ): pass `B.xq_perm` / `B.xs16` explicitly as the xq/xs overrides of run().
 static constexpr int WZY_COLD_MAX_SESS = 4;
 struct alignas(64) ColdLayerReqBig {
     volatile uint32_t ready_seq;
@@ -44,6 +49,7 @@ struct alignas(64) ColdLayerReqBig {
     int cold_cnt[MAX_COLD_GROUPS];
     int cold_tok[MAX_COLD_GROUPS][GRP_MAX];
     float cold_wt[MAX_COLD_GROUPS][GRP_MAX];
+    const uint8_t* cold_blob[MAX_COLD_GROUPS];
     alignas(64) signed char xq_perm[WZY_COLD_MAX_SESS * MAX_W * NE];
     alignas(64) float xs16[WZY_COLD_MAX_SESS * MAX_W * (NE / 16)];
 };
@@ -244,6 +250,11 @@ struct alignas(64) CpuMoePool {
     const ColdLayerReq* cur_req = nullptr;
     const uint8_t* cur_pack = nullptr;
     float* cur_out = nullptr;
+    // P4b: activation staging pointers. ColdLayerReq embeds xq_perm/xs16 after the variable-size
+    // staging area, so ColdLayerReqBig cast to ColdLayerReq* has a different xs16 offset (its xq_perm
+    // is 4x the rows). run() takes explicit overrides; nullptr = the request's own arrays.
+    const signed char* cur_xq = nullptr;
+    const float* cur_xs = nullptr;
     std::atomic<bool> sleep_mode{false};
     void set_sleep(bool v) { sleep_mode.store(v, std::memory_order_release); }
 
@@ -410,7 +421,8 @@ struct alignas(64) CpuMoePool {
             const int r0 = tile * 16;
             const int cnt = req->cold_cnt[cg];
             const int gkey = req->cold_gkey[cg];
-            const uint8_t* base = cur_pack + (size_t) gkey * PER;
+            // P4b: three-tier residency -- a swap-pool (page-in) blob overrides the pack address.
+            const uint8_t* base = req->cold_blob[cg] ? req->cold_blob[cg] : cur_pack + (size_t) gkey * PER;
             const float* tail = (const float*) (base + PER - 16);
             const float sc_gate = tail[0], sc_up = tail[1];
 
@@ -421,8 +433,8 @@ struct alignas(64) CpuMoePool {
 
             if (cnt == 1) {
                 const int t0 = tok_idx[0];
-                const signed char* xp_t = req->xq_perm + (size_t) t0 * NE;
-                const float* xs_t = req->xs16 + (size_t) t0 * (NE / 16);
+                const signed char* xp_t = cur_xq + (size_t) t0 * NE;
+                const float* xs_t = cur_xs + (size_t) t0 * (NE / 16);
                 const __m256i lut = _mm256_setr_epi8(
                     0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,
                     0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
@@ -484,8 +496,8 @@ struct alignas(64) CpuMoePool {
                     }
 
                     for (int b = 0; b < (NE / 64); ++b) {
-                        dot_blk64_multi(g_ptr + b * 36, cnt, req->xq_perm + b * 64, NE, req->xs16 + b * 4, NE / 16, tok_idx, ag4);
-                        dot_blk64_multi(u_ptr + b * 36, cnt, req->xq_perm + b * 64, NE, req->xs16 + b * 4, NE / 16, tok_idx, au4);
+                        dot_blk64_multi(g_ptr + b * 36, cnt, cur_xq + b * 64, NE, cur_xs + b * 4, NE / 16, tok_idx, ag4);
+                        dot_blk64_multi(u_ptr + b * 36, cnt, cur_xq + b * 64, NE, cur_xs + b * 4, NE / 16, tok_idx, au4);
                     }
 
                     for (int j = 0; j < cnt; ++j) {
@@ -550,7 +562,7 @@ struct alignas(64) CpuMoePool {
             for (int cg = 0; cg < n_cold; ++cg) {
                 const int cnt = req->cold_cnt[cg];
                 const int gkey = req->cold_gkey[cg];
-                const uint8_t* base = cur_pack + (size_t) gkey * PER;
+                const uint8_t* base = req->cold_blob[cg] ? req->cold_blob[cg] : cur_pack + (size_t) gkey * PER;
                 const float sc_down = ((const float*) (base + PER - 16))[2];
                 const uint8_t* base_d = base + 2ull * NFF * GU_ROW;
 
@@ -642,10 +654,13 @@ struct alignas(64) CpuMoePool {
         }
     }
 
-    void run(const ColdLayerReq* req, const uint8_t* host_pack, float* out_buf) {
+    void run(const ColdLayerReq* req, const uint8_t* host_pack, float* out_buf,
+             const signed char* xq_ov = nullptr, const float* xs_ov = nullptr) {
         cur_req = req;
         cur_pack = host_pack;
         cur_out = out_buf;
+        cur_xq = xq_ov ? xq_ov : req->xq_perm;
+        cur_xs = xs_ov ? xs_ov : req->xs16;
 
         // Dispatch Phase 1 (seq & 1 == 1, seq & 2 == 0)
         next_task1.store(0, std::memory_order_relaxed);

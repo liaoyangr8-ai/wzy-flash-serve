@@ -1020,7 +1020,27 @@ static void run_round(std::vector<int>& act) {
     // SAME layer: while session 0 blocks on its layer-L cold experts, sessions 1..3 still have already
     // served layers to run on the GPU, so pool work and GPU work overlap instead of alternating.
     static const int stagger = std::getenv("WZY_STAGGER") ? std::max(0, std::atoi(std::getenv("WZY_STAGGER"))) : 1;
+    // WZY_BATCH_SERVICE=1 (default): per-session layer-major order (11-25 baseline; one pool job per
+    // session-layer via service_one_cold_layer) -- each session's ack is written as soon as its own
+    // job finishes, so its GPU stream resumes while the host serves the next session (34.2 tok/s at
+    // 4x64, graph off). 0: merged single job per layer-step (ColdLayerReqBig); waiting for all
+    // sessions before one job + acking them together leaves the GPU idle during pool compute
+    // (measured 27.0 tok/s at 4x64, graph off). Default was flipped to the faster order.
+    static const int svc_legacy = std::getenv("WZY_BATCH_SERVICE")
+                                      ? (std::atoi(std::getenv("WZY_BATCH_SERVICE")) != 0) : 1;
     const int nact = (int) act.size();
+    if (svc_legacy) {
+        for (int si = 0; si < nstages; ++si) {
+            StageGpu& stg = stages[si];
+            for (int l = stg.l_begin; l < stg.l_end; ++l) {
+                for (int j = 0; j < nact; ++j) {
+                    Session& S = sess[act[j]];
+                    session_bind(stg, S, si);
+                    stg.service_one_cold_layer(l, host_pack, &cpu_pool, S.base_seq[si], 1, false);
+                }
+            }
+        }
+    } else {
     for (int si = 0; si < nstages; ++si) {
         StageGpu& stg = stages[si];
         ColdLayerReq* reqs[WZY_MAX_SESS];
@@ -1041,6 +1061,7 @@ static void run_round(std::vector<int>& act) {
             }
             if (m > 0) stg.service_cold_layer_batched(layers, host_pack, &cpu_pool, m, reqs, outs, bases);
         }
+    }
     }
 
     const auto t_sv = std::chrono::steady_clock::now();
@@ -1147,8 +1168,10 @@ int main() {
 
     // This engine is launch-bound (measured: ~90 ms of host enqueue per 4-session round, ~3000 kernel
     // launches). Graph replay here is per session, which makes it always correct, so it is on by default;
-    // WZY_GRAPH_STAGE0=0 turns it off for A/B.
-    if (std::getenv("WZY_GRAPH_STAGE0") == nullptr) setenv("WZY_GRAPH_STAGE0", "1", 1);
+    // WZY_GRAPH_STAGE0: "1" enables CUDA graph replay. Measured A/B on 4x64 (2026-12-21):
+    // graph ON costs ~3.3 tok/s in the multi-session engine (merged 23.7 vs 27.0, legacy 27.5 vs 34.2,
+    // same build) -> default OFF here. The single-stream engine keeps its own default (unset = off).
+    if (std::getenv("WZY_GRAPH_STAGE0") == nullptr) setenv("WZY_GRAPH_STAGE0", "0", 1);
     if (std::getenv("WZY_GRAPH_MAXW") == nullptr) setenv("WZY_GRAPH_MAXW", "4", 1);
     ctx_max = std::getenv("WZY_CTX") ? std::atoi(std::getenv("WZY_CTX")) : KV_VRAM_RING;
     if (ctx_max > KV_VRAM_RING) {
@@ -1421,6 +1444,8 @@ int main() {
     }
 
     wzy_trace("[boot] expert VRAM prefilled\n");
+    // P4b: three-tier residency manager (WZY_COLD_TIER=1; default off = no-op).
+    for (int si = 0; si < nstages; ++si) stages[si].tier_init(hp, exp_path.c_str());
     pf_ctx.resize(nstages);
     for (int si = 0; si < nstages; ++si) pf_ctx[si].init(stages[si]);
 
@@ -1636,5 +1661,12 @@ int main() {
     }
 
     reader.join();
+    for (const auto& stg : stages) {
+        if (stg.tier_on)
+            std::fprintf(stderr, "[tier] dev=%d loads=%lld evicts=%lld fastpaths=%lld vram=%d pool=%d disk=%d%c",
+                         stg.dev, stg.tier_loads, stg.tier_evicts, stg.tier_fastpaths,
+                         stg.tier_res.count(wzy_tier::T_VRAM), stg.tier_res.count(wzy_tier::T_POOL),
+                         stg.tier_res.count(wzy_tier::T_DISK), (char) 10);
+    }
     return 0;
 }

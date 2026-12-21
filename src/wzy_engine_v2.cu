@@ -736,7 +736,16 @@ int main() {
             stages[0].headq = Q8(); stages[0].head_down = Q8(); stages[0].head_up = Q8();
             stages[0].headnorm = Dev(); stages[0].hlogits = Dev();
             stages[0].has_head = false;
-            std::fprintf(stderr, "[wzy-tp] stage0 head freed (stage1 owns the head in TP2)%c", (char) 10);
+            // TP2 never takes the T > MAX_W dense path (prefill is windowed at W <= MAX_W), so the FP16 GEMM
+            // fallback buffers are dead weight: ~60 MiB per card = ~23 more expert slots.  Freed before the
+            // expert budget is derived, like the head above.
+            for (int si = 0; si < nstages; ++si) {
+                CHECK(cudaSetDevice(stages[si].dev));
+                cudaFree(stages[si].w_fp16); stages[si].w_fp16 = nullptr;
+                cudaFree(stages[si].x_fp16); stages[si].x_fp16 = nullptr;
+            }
+            std::fprintf(stderr, "[wzy-tp] w_fp16/x_fp16 freed on both cards (TP2 never uses T > MAX_W)%c", (char) 10);
+            CHECK(cudaSetDevice(stages[0].dev));
         }
     } else {
         init_stage_weights_and_state(stages[0], 0, 0, 48, ctx_max, g, h_cos, h_sin);
@@ -1311,13 +1320,19 @@ int main() {
             s1_job.pos_rows = pos_rows;
             s1_job.par = par;
             s1_job.win_mask = win_mask;
+            int l1_served = stages[1].l_begin;
+            // Read card1's lockstep sequence base BEFORE dispatching the worker: the worker's own
+            // record_forward advances stages[1].cold_seq in rf_tail, so reading it after the store races.
+            const uint32_t s1_base = stages[1].cold_seq;
             const uint32_t jseq = s1_req_seq.load(std::memory_order_relaxed) + 1u;
             s1_req_seq.store(jseq, std::memory_order_release);
-            int l1_served = stages[1].l_begin;
-            const uint32_t s1_base = stages[1].cold_seq;
             const auto tw1 = std::chrono::steady_clock::now();
             stages[0].record_forward(h_pos, h_emb, h_ple, W, false, save_snaps, host_pack, &cpu_pool, want_top16, 0, false,
                                      &stages[1], s1_base, &l1_served, &l0_served, toks, pos_rows, win_mask, par);
+            // TP2: record_forward enqueued all 48 layers and only served layers both cards had already published,
+            // so the GPU queue stays deep; drain the rest here (blocking per layer, pair job per layer).
+            stages[0].tp_drain_pairs(stages[0].l_end, &stages[1], host_pack, &cpu_pool, s0_base, s1_base, W, &l0_served);
+            l1_served = l0_served;
             const auto tw2 = std::chrono::steady_clock::now();
             while (s1_done_seq.load(std::memory_order_acquire) != jseq) _mm_pause();
             CHECK(cudaSetDevice(stages[0].dev));

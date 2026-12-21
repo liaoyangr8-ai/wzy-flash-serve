@@ -1170,46 +1170,29 @@ struct StageGpu {
             if (inline_service && use_cpu_pool && cold_inline && l > l_begin) {
                 service_one_cold_layer(l - 1, host_pack, cpu_pool, base_seq, T, false);
             }
-            if (c.tp_ar) {   // TP2 lockstep (not during the warmup pass: that one uses the chunked path below)
-                // TP2 lockstep: wait for BOTH cards' layer-l handshakes, then serve both in ONE CPU-pool job
-                // (one barrier, both cards' cold experts in parallel).  Blocking waits: a non-blocking own
-                // loop can leave the last layer unserved after the pass ends, and a lagging card stalls the
-                // peer's all-reduce.
-                const bool have_own = (self_l != nullptr && *self_l == l);
-                const bool have_peer = (peer_s0 != nullptr && peer_l0 != nullptr && *peer_l0 == l);
-                if (have_own) {
-                    const uint32_t want_s = base_seq + (uint32_t) (l - l_begin) + 1u;
-                    uint64_t spins = 0;
-                    const auto ts0 = std::chrono::steady_clock::now();
-                    while (h_cold_req[l].ready_seq != want_s) {
-                        _mm_pause();
-                        if ((++spins & 0x0FFFFFFFull) == 0) {
-                            const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - ts0).count();
-                            wzy_trace("[tp] STALL own layer=%d dev=%d want=%u el=%.1fs\n", l, dev, (unsigned) want_s, el);
-                            if (el > 45.0) { wzy_trace("[tp] FATAL own-layer stall >45s abort\n"); std::abort(); }
-                        }
-                    }
+            if (c.tp_ar) {   // TP2 lockstep: NON-blocking opportunistic service (enqueue-first)
+                // The enqueue loop must run ahead of the GPUs: blocking here (wait for layer l, serve, then
+                // launch layer l+1) leaves the stream one layer deep, so every layer pays a full
+                // GPU-finish -> host-pool -> launch round trip (~1.1 ms/layer).  Instead enqueue the whole
+                // window first, serving only layers that BOTH cards have already published, in order; the
+                // engine drains the rest right after record_forward returns (tp_drain_pairs, blocking).
+                if (self_l == nullptr || peer_s0 == nullptr || peer_l0 == nullptr) return;
+                while (*self_l < l_end) {
+                    const int sl = *self_l;
+                    const uint32_t ws = base_seq + (uint32_t) (sl - l_begin) + 1u;
+                    const uint32_t wp = peer_base + (uint32_t) (sl - peer_s0->l_begin) + 1u;
+                    if (h_cold_req[sl].ready_seq != ws) break;
+                    if (peer_s0->h_cold_req[sl].ready_seq != wp) break;
+                    tp_service_layer_pair(sl, peer_s0, host_pack, cpu_pool, base_seq, peer_base, T);
+                    *self_l = sl + 1;
+                    *peer_l0 = sl + 1;
                 }
-                if (have_peer) {
-                    const uint32_t want0 = peer_base + (uint32_t) (l - peer_s0->l_begin) + 1u;
-                    uint64_t spins = 0;
-                    const auto ts0 = std::chrono::steady_clock::now();
-                    while (peer_s0->h_cold_req[l].ready_seq != want0) {
-                        _mm_pause();
-                        if ((++spins & 0x0FFFFFFFull) == 0) {
-                            const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - ts0).count();
-                            wzy_trace("[tp] STALL peer layer=%d dev=%d want=%u el=%.1fs\n", l, peer_s0->dev, (unsigned) want0, el);
-                            if (el > 45.0) { wzy_trace("[tp] FATAL peer-layer stall >45s abort\n"); std::abort(); }
-                        }
-                    }
-                }
-                if (have_own && have_peer) {
-                    tp_service_layer_pair(l, peer_s0, host_pack, cpu_pool, base_seq, peer_base, T);
-                    *self_l = l + 1;
-                    *peer_l0 = l + 1;
-                } else {
-                    if (have_own) { service_one_cold_layer(l, host_pack, cpu_pool, base_seq, T, false); *self_l = l + 1; }
-                    if (have_peer) { peer_s0->service_one_cold_layer(l, host_pack, cpu_pool, peer_base, T, false); *peer_l0 = l + 1; }
+                // Bound the launch queue: ~24 layers deep is the empirically safe depth (see tp_chunk warmup);
+                // beyond it, block-drain this card's pair up to the layer just enqueued.
+                static const int tp_lead = std::getenv("WZY_TP_LEAD") ? std::max(2, std::atoi(std::getenv("WZY_TP_LEAD"))) : 8;
+                if (l - *self_l + 1 >= tp_lead) {
+                    tp_drain_pairs(l + 1, peer_s0, host_pack, cpu_pool, base_seq, peer_base, T, self_l);
+                    *peer_l0 = *self_l;
                 }
                 return;
             }
@@ -1767,6 +1750,16 @@ struct StageGpu {
             std::atomic_thread_fence(std::memory_order_seq_cst);
             reqs[i]->cpu_done_seq = want[i];
         }
+    }
+    // TP2: blocking drain of every layer still owed after record_forward's enqueue pass.  tp_service_layer_pair
+    // waits for both cards' layer-l handshake, so this is the exact serialization point that keeps the two GPUs
+    // lockstep while the queued layers keep running ahead of the host.
+    void tp_drain_pairs(int l_stop, StageGpu* peer, const uint8_t* host_pack, CpuMoePool* cpu_pool,
+                        uint32_t base0, uint32_t base1, int T, int* next_l) {
+        if (peer == nullptr || cpu_pool == nullptr) return;
+        int l = next_l ? *next_l : l_begin;
+        for (; l < l_stop; ++l) tp_service_layer_pair(l, peer, host_pack, cpu_pool, base0, base1, T);
+        if (next_l) *next_l = l;
     }
 
     void service_cold_layers(const uint8_t* host_pack, CpuMoePool* cpu_pool, uint32_t base_seq, int T, bool skip_compute = false, int start_l = -1) {

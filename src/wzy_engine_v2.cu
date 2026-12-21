@@ -6,7 +6,7 @@
 #include "wzy_mtp.cuh"
 #include "wzy_prefill_tc.cuh"
 #include "wzy_suffix.cuh"
-#include "model_profile.cuh"
+#include "strata/core/dflash2.hpp"
 #include <csignal>
 #include <cstring>
 #include <fstream>
@@ -15,7 +15,7 @@
 static volatile sig_atomic_t g_cancel_req = 0;
 static void on_sigusr1_cancel(int) { g_cancel_req = 1; }
 
-// is_qsa_layer -> active_profile().layers.is_qsa(l)  (model_profile.cuh)
+static bool is_qsa_layer(int l) { return (l % 4) == 3; }
 
 struct GenCfg {
     int max_new = 512;
@@ -324,15 +324,15 @@ static void init_stage_weights_and_state(StageGpu& s, int dev, int lb, int le, i
     cublasSetStream(s.cublas, s.stream);
     cublasSetMathMode(s.cublas, CUBLAS_DEFAULT_MATH);
 
-    s.L.resize(active_profile().layers.n_layers);
-    s.conv.resize(active_profile().layers.n_layers);
-    s.ssm.resize(active_profile().layers.n_layers);
+    s.L.resize(48);
+    s.conv.resize(48);
+    s.ssm.resize(48);
     s.n_qsa = 0;
     s.n_gdn = 0;
 
     for (int l = lb; l < le; ++l) {
         LayerW& w = s.L[l];
-        w.qsa = active_profile().layers.is_qsa(l);
+        w.qsa = is_qsa_layer(l);
         if (w.qsa) w.qsa_local = s.n_qsa++;
         else w.gdn_local = s.n_gdn++;
 
@@ -532,8 +532,10 @@ static void init_stage_weights_and_state(StageGpu& s, int dev, int lb, int le, i
     // Stage A: per-stage handshake epoch (device memory; bumped in-stream at each window end).
     CHECK(cudaMalloc((void**) &s.d_epoch, 4));
     CHECK(cudaMemset(s.d_epoch, 0, 4));
-    CHECK(cudaHostAlloc((void**) &s.h_toks_g, 64 * 4, cudaHostAllocMapped | cudaHostAllocPortable));
     CHECK(cudaMalloc(&s.dpos, 4));
+    CHECK(cudaMalloc(&s.dpos_rows, MAX_W * 4));         // tree verify: per-row logical RoPE positions
+    CHECK(cudaMalloc(&s.d_win_mask, MAX_W * 4));        // tree verify: per-query-row ancestor bitmask
+    CHECK(cudaMalloc(&s.d_par, MAX_W * 4));             // tree verify: per-row parent node
     CHECK(cudaMalloc(&s.dmisses, 4));
     CHECK(cudaMalloc(&s.d_hits, 4));
     CHECK(cudaMemset(s.d_hits, 0, 4));
@@ -567,9 +569,40 @@ static void init_stage_weights_and_state(StageGpu& s, int dev, int lb, int le, i
 
 static void alloc_stage_expert_vram(StageGpu& s) {
     CHECK(cudaSetDevice(s.dev));
+    // DFlash2 feature tap (README 14): reserve the capture ring BEFORE the expert budget is derived from
+    // free VRAM, so the pool yields a known number of slots instead of the allocation failing later.
+    {
+        static const bool dflash_on = std::getenv("WZY_DFLASH_CAP") != nullptr || std::getenv("WZY_DFLASH") != nullptr;
+        if (dflash_on && s.dflash_feat == nullptr) {
+            const int ring = s.dflash_ring;
+            CHECK(cudaMalloc(&s.dflash_feat, (size_t) ring * 5 * NE * 4));
+            if (std::getenv("WZY_DFLASH_SCORE") != nullptr || std::getenv("WZY_DFLASH_DUMP") != nullptr) {
+                CHECK(cudaMalloc(&s.dflash_raw4, (size_t) s.dflash_raw4_ring * 5 * HCD * 4));
+                CHECK(cudaMalloc(&s.dflash_ple4, (size_t) s.dflash_raw4_ring * HCD * 4));
+                CHECK(cudaMalloc(&s.dflash_ple_pre, (size_t) MAX_W * HCD * 4));
+            }
+            s.dflash_on_effective = true;
+        }
+    }
     const size_t reserve_mib = std::getenv("WZY_RESERVE_MIB") ? std::atol(std::getenv("WZY_RESERVE_MIB")) : 150;
     size_t free_b = 0, total_b = 0;
     CHECK(cudaMemGetInfo(&free_b, &total_b));
+    // DFlash2 drafter (README 14): pack 760 MB + q8_0 draft head 153 MB + K/V ring + logits ~ 1.7 GB.
+    // Reserved before the expert budget is derived, and on stage 0 only -- that is where the drafter runs,
+    // because the token embedding table lives there.
+    {
+        static const bool df2_want = std::getenv("WZY_DFLASH") != nullptr;
+        static const size_t df2_mb = std::getenv("WZY_DFLASH_VRAM_MB")
+                                   ? (size_t) std::max(256, std::atoi(std::getenv("WZY_DFLASH_VRAM_MB"))) : 1800;
+        if (df2_want && s.l_begin == 0) {
+            const size_t want = df2_mb << 20;
+            if (free_b > want + (size_t) 512 * 1024 * 1024) {
+                free_b -= want;
+                std::fprintf(stderr, "[wzy-v2] GPU%d reserves %zu MiB for the DFlash2 drafter%c", s.dev,
+                             (size_t) df2_mb, (char) 10);
+            }
+        }
+    }
     const size_t res_b = reserve_mib * 1024ull * 1024ull;
     const size_t budget = free_b > res_b + 64 * PER ? (free_b - res_b) : (free_b / 2);
     const int max_stage_experts = (s.l_end - s.l_begin) * NEXP;
@@ -825,7 +858,7 @@ int main() {
     // Register the BF16 embedding mmap as mapped host (UVA) memory so the MTP draft chain can gather
     // embeddings on device. This costs no VRAM (a device-side table would need 1.27 GiB, only ~0.55 free).
     const uint16_t* d_emb_uva = nullptr;
-    const bool emb_uva_on = (std::getenv("WZY_EMB_UVA") != nullptr);
+    const bool emb_uva_on = (std::getenv("WZY_EMB_UVA") != nullptr) || (std::getenv("WZY_DFLASH") != nullptr);
     if (bf_emb_base != nullptr && emb_uva_on) {
         void* reg_base = (void*) ((uint8_t*) bf_emb_base - 256);
         const size_t reg_len = 256 + (size_t) NVOCAB * NE * 2;
@@ -844,7 +877,12 @@ int main() {
             }
         }
     }
-    if (d_emb_uva != nullptr) {
+    // WZY_EMB_UVA switches the ENGINE's own first-layer embedding to the device gather. The DFlash2 drafter
+    // also needs a device-readable embedding table, but switching the engine's path would change the target's
+    // output (measured: hash a73b2677 -> 8c13402b). So the registration now happens for either switch while
+    // only WZY_EMB_UVA changes what the engine does; the drafter uses `d_emb_uva` directly.
+    const bool emb_uva_engine = (std::getenv("WZY_EMB_UVA") != nullptr);
+    if (d_emb_uva != nullptr && emb_uva_engine) {
         if (mtp.enabled) mtp.set_emb_table(d_emb_uva);
         CHECK(cudaSetDevice(stages[0].dev));
         stages[0].set_emb_dev(d_emb_uva);
@@ -941,13 +979,22 @@ int main() {
         p0 = p1; p1 = cur;
     };
 
-    auto stage_ple_window = [&](const int* toks, int T, bool advance_state, float* ple_buf = nullptr, const int* prev_ov = nullptr) {
+    // `par` (tree verify, README 11): per-row parent node, so the 3-gram PLE context of a row comes from
+    // its own ancestor chain (`root -> ... -> row`) instead of the previous row in the window.
+    auto stage_ple_window = [&](const int* toks, int T, bool advance_state, float* ple_buf = nullptr,
+                                const int* prev_ov = nullptr, const int* par = nullptr) {
         int p0 = prev_ov ? prev_ov[0] : ple_prev[0];
         int p1 = prev_ov ? prev_ov[1] : ple_prev[1];
         float* base_dst = ple_buf ? ple_buf : h_ple;
         uint32_t r_win[MAX_BATCH][PLE_HEADS];
         for (int t = 0; t < T; ++t) {
             const int cur = toks[t];
+            if (par != nullptr) {
+                const int pa = par[t];
+                p1 = (pa >= 0) ? toks[pa] : (prev_ov ? prev_ov[1] : ple_prev[1]);
+                const int g = (pa >= 0) ? par[pa] : -1;
+                p0 = (g >= 0) ? toks[g] : (prev_ov ? prev_ov[0] : ple_prev[0]);
+            }
             const int32_t t3[3] = {p0, p1, cur};
             int64_t ctx[PLE_NG];
             ctx[0] = cur;
@@ -1027,6 +1074,9 @@ int main() {
         bool save_snaps = false;
         bool fast_greedy = false;
         bool want_top16 = false;
+        const int* pos_rows = nullptr;             // tree verify: per-row logical positions (or nullptr)
+        const unsigned int* win_mask = nullptr;    // tree verify: per-row ancestor masks (or nullptr)
+        const int* par = nullptr;                  // tree verify: per-row parent nodes (or nullptr)
         uint32_t s1_base = 0;
     } s1_job;
     alignas(64) std::atomic<uint32_t> s1_req_seq{0};
@@ -1061,7 +1111,8 @@ int main() {
                                           (size_t) W * HCD * 4, stages[1].stream));
                 s1_job.s1_base = stages[1].cold_seq;
                 stages[1].record_forward(h_pos, h_emb, h_ple, W, s1_job.need_logits, s1_job.save_snaps,
-                                         host_pack, &cpu_pool, s1_job.want_top16, 0, false);
+                                         host_pack, &cpu_pool, s1_job.want_top16, 0, false, nullptr, 0, nullptr,
+                                         nullptr, nullptr, s1_job.pos_rows, s1_job.win_mask, s1_job.par);
                 if (s1_job.need_logits && !s1_job.fast_greedy && !s1_job.want_top16) {
                     CHECK(cudaMemcpyAsync(h_logits, stages[1].hlogits.p, (size_t) W * NVOCAB * 4,
                                           cudaMemcpyDeviceToHost, stages[1].stream));
@@ -1136,12 +1187,14 @@ int main() {
         }
     };
     auto run_verify_window = [&](const int* toks, int W, int base_pos, bool need_logits, bool promote,
-                                 bool fast_greedy = false, bool want_top16 = false, bool is_prefill_step = false) {
+                                 bool fast_greedy = false, bool want_top16 = false, bool is_prefill_step = false,
+                                 const int* pos_rows = nullptr, const unsigned int* win_mask = nullptr,
+                                 const int* par = nullptr) {
         const auto tw0 = std::chrono::steady_clock::now();
         *h_pos = base_pos;
         for (int t = 0; t < W; ++t) stage_one_emb(h_emb + (size_t) t * NE, toks[t]);
         inject_img_emb(h_emb, base_pos, W);
-        stage_ple_window(toks, W, is_prefill_step || W == 1);
+        stage_ple_window(toks, W, is_prefill_step || W == 1, nullptr, nullptr, par);
         const auto tw_stage = std::chrono::steady_clock::now();
         if (!is_prefill_step) prof_stage_ms += std::chrono::duration<double, std::milli>(tw_stage - tw0).count();
         const bool save_snaps = (!is_prefill_step && W > 1);
@@ -1159,7 +1212,7 @@ int main() {
                          base_pos, W, (double) h_emb[0], se, (double) h_ple[0], sp, (char) 10);
         }
         stages[0].record_forward(h_pos, h_emb, h_ple, W, !pp2 && need_logits, save_snaps, host_pack, &cpu_pool, want_top16, 0, false,
-                                 nullptr, 0, nullptr, &l0_served, toks);
+                                 nullptr, 0, nullptr, &l0_served, toks, pos_rows, win_mask, par);
 
         if (pp2) {
             CHECK(cudaEventRecord(ev_s0_done, stages[0].stream));
@@ -1169,6 +1222,9 @@ int main() {
             s1_job.save_snaps = save_snaps;
             s1_job.fast_greedy = fast_greedy;
             s1_job.want_top16 = want_top16;
+            s1_job.pos_rows = pos_rows;
+            s1_job.par = par;
+            s1_job.win_mask = win_mask;
             const uint32_t jseq = s1_req_seq.load(std::memory_order_relaxed) + 1u;
             s1_req_seq.store(jseq, std::memory_order_release);
             const auto tw1 = std::chrono::steady_clock::now();
@@ -1385,7 +1441,8 @@ int main() {
     auto mtp_propose = [&](int cell0, int n_cells, const int* next_toks, int max_drafts,
                            float spec_min_p, const std::vector<int>& stops, std::vector<int>& drafts_out,
                            const int* sfx_cand = nullptr, int sfx_k = 0, int sfx_match = 0,
-                           std::vector<int>* b_toks_out = nullptr, SuffixDrafter* sfx_ext = nullptr) {
+                           std::vector<int>* b_toks_out = nullptr, SuffixDrafter* sfx_ext = nullptr,
+                           int* alt0 = nullptr) {
         drafts_out.clear();
         if (b_toks_out) b_toks_out->clear();
         if (!mtp.enabled || max_drafts <= 0 || n_cells <= 0) return;
@@ -1416,6 +1473,8 @@ int main() {
         warm_ple_token(next_toks[n_cells - 1], warm_p0, warm_p1);
         CHECK(cudaStreamSynchronize(mtp.stream));
         int d_tok = *mtp.h_out_tok;
+        // Tree verify: runner-up at this position (only meaningful for the very first draft step).
+        if (alt0 != nullptr) *alt0 = *mtp.h_out_tok2;
         float d_prob = *mtp.h_out_prob;
         auto is_stop_id = [&](int id) {
             for (int s : stops) if (id == s) return true;
@@ -2016,6 +2075,136 @@ int main() {
         const bool want_top16 = no_rep && !fast_greedy && !dbg_tops && (cfg.top_k > 0 && cfg.top_k <= 16);
         run_verify_window(&ids[nprompt - 1], 1, nprompt - 1, true, true, fast_greedy, want_top16);
         state_tokens.push_back(ids[nprompt - 1]);
+        // ---- DFlash2 drafter (README 14): block-diffusion draft source, up to 7 drafts per pass.
+        // Everything is env-gated so the default path stays byte-identical.
+        strata::core::Dflash2Drafter df2;
+        bool df2_on = false;
+        float* d_df2_taps = nullptr;
+        int df2_last_pos = nprompt;
+        std::vector<int32_t> df2_vocab;
+        int32_t df2_drafts[7] = {0};
+        float df2_probs[7] = {0.f};
+        std::string df2_err;
+        std::vector<float> df2_ctx_host;   // host copy of the context taps (for WZY_DFLASH_DUMP)
+        float* d_df2_blockemb = nullptr;   // the drafter block rows' embeddings (dump only)
+        int df2_win_pos0 = 0, df2_win_nnew = 0, df2_win_anchor = 0, df2_sampled0 = -1;
+        bool df2_win_live = false;
+        std::vector<int32_t> df2_slog;     // 4 per window: pos0, n_new, anchor, sampled0
+        std::vector<float> df2_aemb, df2_aemb_tmp;   // per window: the anchor's embedding row
+        // The five taps live on two different cards (5,15 -> stage0; 25,35,45 -> stage1), so the drafter's
+        // staging buffer is filled slot by slot with peer copies.
+        auto df2_stage_row = [&](int pos, int row) {
+            CHECK(cudaSetDevice(stages[0].dev));
+            {
+                static bool once = false;
+                if (!once) {
+                    once = true;
+                    std::fprintf(stderr, "[DF2DBG] taps=%p feat0=%p feat1=%p stream0=%p dev0=%d dev1=%d lb1=%d%c",
+                                 (void*) d_df2_taps, (void*) stages[0].dflash_feat, (void*) stages[1].dflash_feat,
+                                 (void*) stages[0].stream, stages[0].dev, stages[1].dev, stages[1].l_begin, (char) 10);
+                }
+            }
+            for (int s = 0; s < 5; ++s) {
+                const int layer = 5 + 10 * s;
+                StageGpu& src = (layer < stages[1].l_begin) ? stages[0] : stages[1];
+                float* dstp = d_df2_taps + (size_t) (row * 5 + s) * NE;
+                const float* srcp = src.dflash_feat + (size_t) (((pos % src.dflash_ring) * 5) + s) * NE;
+                if (src.dev == stages[0].dev) {
+                    CHECK(cudaMemcpyAsync(dstp, srcp, (size_t) NE * 4, cudaMemcpyDeviceToDevice, stages[0].stream));
+                } else {
+                    CHECK(cudaMemcpyPeerAsync(dstp, stages[0].dev, srcp, src.dev, (size_t) NE * 4, stages[0].stream));
+                }
+            }
+        };
+        if (std::getenv("WZY_DFLASH") != nullptr) {
+            auto env_or = [](const char* k, const char* d) {
+                const char* v = std::getenv(k);
+                return std::string(v != nullptr ? v : d);
+            };
+            const std::string p_pack = env_or("WZY_DFLASH_PACK", "/home/liaoyang/draft_probe/dflash2.pack");
+            const std::string p_head = env_or("WZY_DFLASH_HEAD", "/home/liaoyang/draft_probe/dflash2_head.q8_0");
+            const std::string p_voc = env_or("WZY_DFLASH_VOCAB",
+                "/home/liaoyang/models/Maximilian228--Qwen3.8-Flash-Next-NVFP4-GPTQ-Strata/mtp/draft_vocab.bin");
+            CHECK(cudaSetDevice(stages[0].dev));
+            bool ok = df2.load(p_pack, stages[0].dev, df2_err);
+            if (!ok) {
+                std::fprintf(stderr, "[DF2] load %s failed: %s%c", p_pack.c_str(), df2_err.c_str(), (char) 10);
+            } else {
+                // The head is the draft vocabulary's rows already gathered to ggml Q8_0 (tools/make_dflash2_head.py).
+                std::FILE* hf = std::fopen(p_head.c_str(), "rb");
+                void* d_head = nullptr;
+                if (hf == nullptr) {
+                    ok = false;
+                    std::fprintf(stderr, "[DF2] cannot open %s%c", p_head.c_str(), (char) 10);
+                } else {
+                    std::fseek(hf, 0, SEEK_END);
+                    const long hbytes = std::ftell(hf);
+                    std::fseek(hf, 0, SEEK_SET);
+                    std::vector<unsigned char> hbuf((size_t) hbytes);
+                    if (std::fread(hbuf.data(), 1, (size_t) hbytes, hf) != (size_t) hbytes) ok = false;
+                    std::fclose(hf);
+                    if (ok) {
+                        CHECK(cudaMalloc(&d_head, (size_t) hbytes));
+                        CHECK(cudaMemcpy(d_head, hbuf.data(), (size_t) hbytes, cudaMemcpyHostToDevice));
+                        std::printf("[DF2] draft head: %ld bytes (%.1f MiB)\n", hbytes, (double) hbytes / 1048576.0, (char) 10);
+                    }
+                }
+                if (ok) {
+                    std::FILE* vf = std::fopen(p_voc.c_str(), "rb");
+                    if (vf != nullptr) {
+                        std::fseek(vf, 0, SEEK_END);
+                        const long vbytes = std::ftell(vf);
+                        std::fseek(vf, 0, SEEK_SET);
+                        df2_vocab.resize((size_t) vbytes / 4);
+                        if (std::fread(df2_vocab.data(), 4, df2_vocab.size(), vf) != df2_vocab.size()) df2_vocab.clear();
+                        std::fclose(vf);
+                    }
+                    std::printf("[DF2] draft vocab: %zu ids\n", df2_vocab.size());
+                    auto embed_cb = [&](const int32_t* toks, int n, float* out, cudaStream_t cs) {
+                        dim3 g((NE + 255) / 256, n);
+                        mtp_gather_bf16_emb<<<g, 256, 0, cs>>>(d_emb_uva, toks, out, n);
+                        if (d_df2_blockemb != nullptr) {
+                            cudaMemcpyAsync(d_df2_blockemb, out, (size_t) n * NE * 4, cudaMemcpyDeviceToDevice, cs);
+                        }
+                    };
+                    ok = df2.bind_raw(embed_cb, d_head, /*q8_0=*/8, (int64_t) df2_vocab.size(), df2_vocab, df2_err);
+                    if (!ok) std::fprintf(stderr, "[DF2] bind failed: %s%c", df2_err.c_str(), (char) 10);
+                }
+            }
+            if (ok) {
+                CHECK(cudaMalloc(&d_df2_taps, (size_t) MAX_W * 5 * NE * 4));
+                if (std::getenv("WZY_DFLASH_DUMP") != nullptr || std::getenv("WZY_DFLASH_SCORE") != nullptr) {
+                    CHECK(cudaMalloc(&d_df2_blockemb, (size_t) 8 * NE * 4));
+                }
+                // Prompt rows as context (the drafter's ring is 2064 slots, so feed at most the tail).
+                const int cpos = std::max(0, nprompt - 2048);
+                const int crows = nprompt - cpos;
+                df2_ctx_host.assign((size_t) crows * 5 * NE, 0.f);
+                bool ctx_ok = cudaGetLastError() == cudaSuccess;
+                for (int off = 0; off < crows && ctx_ok; off += MAX_W) {
+                    const int n = std::min(MAX_W, crows - off);
+                    for (int i = 0; i < n; ++i) df2_stage_row(cpos + off + i, i);
+                    ctx_ok = df2.context(d_df2_taps, n, cpos + off, df2_err);
+                    CHECK(cudaMemcpy(df2_ctx_host.data() + (size_t) off * 5 * NE, d_df2_taps,
+                                     (size_t) n * 5 * NE * 4, cudaMemcpyDeviceToHost));
+                }
+                if (!ctx_ok) {
+                    std::fprintf(stderr, "[DF2] context failed: %s%c", df2_err.c_str(), (char) 10);
+                } else {
+                    df2_on = true;
+                    std::printf("[DF2] drafter ready: %d context rows, %.1f MiB vram, ms_ctx=%.2f\n", crows,
+                                (double) df2.vram_bytes() / 1048576.0, df2.ms_ctx);
+                }
+            }
+        }
+        // M1 acceptance check: both stage streams are idle here, so the captured drafter features can be
+        // compared against a host reduction of the raw residual rows.
+        if (std::getenv("WZY_DFLASH_CAP") != nullptr) {
+            for (int si = 0; si < nstages; ++si) {
+                CHECK(cudaSetDevice(stages[si].dev));
+                stages[si].dflash_dump(nprompt - 2);
+            }
+        }
 
         std::vector<int> history = ids;
         int cur_tok = 0;
@@ -2043,17 +2232,22 @@ int main() {
         prof_wins = 0;
         const auto t_dec0 = std::chrono::steady_clock::now();
         static const int wzy_pipe_tok = std::getenv("WZY_PIPE_TOK") ? std::max(0, std::atoi(std::getenv("WZY_PIPE_TOK"))) : 0;
+        // Tree verify (README 11). 0 = off; the linear verify path is untouched and stays the default.
+        const int wzy_tree = std::getenv("WZY_TREE") ? std::atoi(std::getenv("WZY_TREE")) : 0;
         int generated = 0;
         const char* finish = "length";
         int cur_pos = nprompt;
         int unfed_cell0 = nprompt - 1;
         std::vector<int> unfed_next = {cur_tok};
-        long long drafts_offered = 0, drafts_accepted = 0;
+        long long drafts_offered = 0, drafts_accepted = 0, tree_wins = 0, tree_nodes = 0;
+        long long tree_bfork = 0;   // tree windows whose accepted path left the A chain
+        long long tree_dup_chk = 0, tree_dup_bad = 0;   // duplicate-branch exactness oracle (WZY_TREE=2)
+        static std::vector<float> dbg_pair((size_t) 2 * NVOCAB);   // WZY_TREE=2 oracle scratch
+        long long tree_try = 0, tree_fork = 0;   // diagnostics: gate passed / real fork taken
         std::vector<int> drafts, win_toks, b_toks;
         SuffixDrafter sfx(3, 32, std::max<size_t>(65536, ids.size() + (size_t) cfg.max_new + 1024));
         sfx.append(ids.data(), ids.size());
         int sfx_buf[MAX_W + 4];
-
         auto is_stop_tok = [&](int t) {
             for (int s : cfg.stops) if (t == s) return true;
             return false;
@@ -2141,9 +2335,79 @@ int main() {
             const int sfx_match = sfx.last_match();
             const auto tm0 = std::chrono::steady_clock::now();
             b_toks.clear();
+            int alt_tok = -1;
+            if (df2_on) {
+                // DFlash2: one block pass -> up to 7 drafts, fed the committed taps since the last call.
+                const int n_new = std::min(cur_pos - df2_last_pos, MAX_W);
+                bool df2_ok = n_new > 0;
+                if (df2_ok) {
+                    for (int i = 0; i < n_new; ++i) df2_stage_row(df2_last_pos + i, i);
+                    df2_ok = df2.draft(d_df2_taps, n_new, df2_last_pos, cur_tok, df2_drafts, df2_probs, df2_err);
+                    if (!df2_ok) {
+                        std::fprintf(stderr, "[DF2] draft failed: %s%c", df2_err.c_str(), (char) 10);
+                        df2_on = false;   // fall back to the MTP chain for the rest of the request
+                    }
+                }
+                drafts.clear();
+                if (df2_ok) {
+                    static bool once2 = false;
+                    if (!once2) {
+                        once2 = true;
+                        std::fprintf(stderr, "[DF2] first draft: n_new=%d pos0=%d anchor=%d embtab=%p%c", n_new,
+                                     df2_last_pos, cur_tok, (void*) stages[0].d_emb_table, (char) 10);
+                    }
+                    {
+                        static bool dumped = false;
+                        const char* dpath = std::getenv("WZY_DFLASH_DUMP");
+                        if (!dumped && dpath != nullptr) {
+                            dumped = true;
+                            std::vector<float> row((size_t) n_new * 5 * NE, 0.f);
+                            CHECK(cudaMemcpy(row.data(), d_df2_taps, (size_t) n_new * 5 * NE * 4,
+                                             cudaMemcpyDeviceToHost));
+                            std::FILE* f = std::fopen(dpath, "wb");
+                            if (f != nullptr) {
+                                const int32_t hdr[5] = {(int32_t) (df2_ctx_host.size() / (5 * NE)),
+                                                        n_new, 0, (int32_t) df2_last_pos, cur_tok};
+                                std::fwrite("DF2D", 1, 4, f);
+                                std::fwrite(hdr, 4, 5, f);
+                                std::fwrite(df2_ctx_host.data(), 4, df2_ctx_host.size(), f);
+                                std::fwrite(row.data(), 4, row.size(), f);
+                                std::fwrite(df2_drafts, 4, 7, f);
+                                if (d_df2_blockemb != nullptr) {
+                                    std::vector<float> be((size_t) 8 * NE, 0.f);
+                                    CHECK(cudaMemcpy(be.data(), d_df2_blockemb, (size_t) 8 * NE * 4,
+                                                     cudaMemcpyDeviceToHost));
+                                    std::fwrite(be.data(), 4, be.size(), f);
+                                }
+                                std::fclose(f);
+                                std::fprintf(stderr, "[DF2] dumped %d ctx + %d new rows to %s (theirs=%d %d %d)%c",
+                                             hdr[0], n_new, dpath, df2_drafts[0], df2_drafts[1], df2_drafts[2],
+                                             (char) 10);
+                            }
+                        }
+                    }
+                    // Draft ids come straight from the selector; UNPROVEN whether they are target token ids
+                    // or draft-vocabulary row indices -- the mapping experiment changed acceptance by 0, so
+                    // it stays unmapped until the replay harness can tell the two apart (README 14.10).
+                    for (int k = 0; k < 7; ++k) drafts.push_back(df2_drafts[k]);
+                    // Scoring log (WZY_DFLASH_SCORE): one record per drafted window, so the offline replay
+                    // can compute the drafter's first-token hit rate against the target's real argmax.
+                    df2_win_pos0 = df2_last_pos;
+                    df2_win_nnew = n_new;
+                    df2_win_anchor = cur_tok;
+                    df2_win_live = true;
+                    if (d_df2_blockemb != nullptr && std::getenv("WZY_DFLASH_SCORE") != nullptr) {
+                        df2_aemb_tmp.resize((size_t) 8 * NE);
+                        CHECK(cudaMemcpy(df2_aemb_tmp.data(), d_df2_blockemb, (size_t) 8 * NE * 4,
+                                         cudaMemcpyDeviceToHost));
+                    }
+                    df2_last_pos += n_new;
+                }
+            } else {
             mtp_propose(unfed_cell0, (int) unfed_next.size(), unfed_next.data(),
                         want_k, cfg.spec_min_p, cfg.stops, drafts,
-                        sfx_buf, sfx_k, sfx_match, wzy_pipe_tok > 0 ? &b_toks : nullptr, &sfx);
+                        sfx_buf, sfx_k, sfx_match, wzy_pipe_tok > 0 ? &b_toks : nullptr, &sfx, &alt_tok);
+            }
             prof_mtp_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tm0).count();
 
             drafts_offered += (long long) drafts.size();
@@ -2158,6 +2422,152 @@ int main() {
                                 ? std::min((int) b_toks.size(), b_cap)
                                 : 0;
             if (W_B <= 0) {
+                // ---- TREE VERIFY (README 11, WZY_TREE=1): two candidate chains sharing one root ----
+                // Node order = depth order (root, A1, B1, A2, B2, ...), so a node's index is at once its KV
+                // slot in the window and its row in the verify batch. `t_vis[k]` is node k's ancestor set as a
+                // bitmask over window rows; the attention kernel masks every other window cell to -inf, so a
+                // row sees exactly its own path (siblings at the same depth cannot see each other).
+                // Gated to `cur_pos + MAX_W <= IDX_TOPK` because the QSA pooled block index (IDX_BLK=4 keys)
+                // is not tree-aware -- above that threshold a rejected branch would pollute the pool.
+                if (wzy_tree > 0 && fast_greedy && !want_top16 && cur_pos + MAX_W + 8 <= IDX_TOPK) {
+                    ++tree_try;
+                    // Branch B: the MTP head's runner-up at this position, continued by the suffix drafter
+                    // when it has a match. (Below `sfx_match >= 6` the suffix chain is usually empty, which
+                    // is why the runner-up, not the suffix drafter, is the fork's real source.)
+                    int b_chain[MAX_W];
+                    int nb = 0;
+                    if (alt_tok >= 0 && (drafts.empty() || alt_tok != drafts[0])) b_chain[nb++] = alt_tok;
+                    for (int i = 0; i < sfx_k && nb < 3; ++i) {
+                        if (sfx_buf[i] >= 0 && (nb == 0 || sfx_buf[i] != b_chain[nb - 1])) b_chain[nb++] = sfx_buf[i];
+                    }
+                    const int LA = std::min<int>(3, (int) drafts.size());
+                    const int LB = std::min<int>(3, nb);
+                    // WZY_TREE=2: diagnostic -- branch B duplicates branch A's first draft. The tree then has a
+                    // sibling row with an identical token, which isolates "sibling row present" from "runner-up
+                    // accepted" when comparing against the linear stream.
+                    if (wzy_tree >= 2 && !drafts.empty()) { nb = 1; b_chain[0] = drafts[0]; }
+                    const bool fork_ok = (LA > 0 && LB > 0);
+                    {
+                        static int dbg_left = 6;
+                        if (dbg_left-- > 0) {
+                            std::fprintf(stderr, "[TREE-DBG] pos=%d dsz=%d L=%d/%d d0=%d alt=%d sfx_k=%d fork=%d%c", cur_pos,
+                                         (int) drafts.size(), LA, LB, drafts.empty() ? -1 : drafts[0],
+                                         alt_tok, sfx_k, fork_ok ? 1 : 0, (char) 10);
+                        }
+                    }
+                    // Only a genuine fork (two different first drafts) buys anything over the linear chain.
+                    if (fork_ok) {
+                        ++tree_fork;
+                        int t_tok[MAX_W], t_par[MAX_W], t_depth[MAX_W], t_path[MAX_W];
+                        unsigned int t_vis[MAX_W];
+                        int n = 1, pa = 0, pb = 0;
+                        t_tok[0] = cur_tok; t_par[0] = -1; t_depth[0] = 0; t_vis[0] = 1u; t_path[0] = 0;
+                        for (int d = 1; d <= std::max(LA, LB) && n < MAX_W; ++d) {
+                            if (d <= LA && n < MAX_W) {
+                                t_tok[n] = drafts[d - 1]; t_par[n] = pa; t_depth[n] = d;
+                                t_vis[n] = t_vis[pa] | (1u << n); pa = n; ++n;
+                            }
+                            if (d <= LB && n < MAX_W) {
+                                t_tok[n] = b_chain[d - 1]; t_par[n] = pb; t_depth[n] = d;
+                                t_vis[n] = t_vis[pb] | (1u << n); pb = n; ++n;
+                            }
+                        }
+                        // WZY_TREE=3: diagnostic -- give row 2 row 1's exact visible set (its own cell is masked
+                        // out). With a duplicated token the two rows then have byte-identical inputs at
+                        // identical cell indices, so any remaining logit gap is a cross-row state defect
+                        // rather than attention summation order.
+                        if (wzy_tree >= 3 && n >= 3) { t_vis[2] = t_vis[1]; t_depth[2] = t_depth[1]; }
+                        run_verify_window(t_tok, n, cur_pos, true, true, true, false, false, t_depth, t_vis, t_par);
+                        // Greedy tree acceptance: from the root take the child whose token equals the argmax of
+                        // its parent's logits; the first miss becomes the bonus token (same rule as linear).
+                        int np = 1, cu = 0, bonus = -1;
+                        // Oracle-free exactness check (WZY_TREE=2): in duplicate mode rows 1 and 2 carry the
+                        // SAME token, the same RoPE position and the same ancestor set, so their logits must be
+                        // bit-identical. Any mismatch means the tree plumbing (parent state load / per-row RoPE
+                        // / mask / PLE chain) is wrong -- and it is checked at the SAME window width, which is
+                        // the only comparison this engine's expert-residency rounding can survive.
+                        if (wzy_tree >= 2 && n >= 3) {
+                            ++tree_dup_chk;
+                            StageGpu& lastd = stages.back();
+                            CHECK(cudaSetDevice(lastd.dev));
+                            CHECK(cudaMemcpyAsync(dbg_pair.data(), lastd.hlogits.p + (size_t) NVOCAB,
+                                                  (size_t) 2 * NVOCAB * 4, cudaMemcpyDeviceToHost, lastd.stream));
+                            CHECK(cudaStreamSynchronize(lastd.stream));
+                            int a1 = 0, a2 = 0;
+                            float v1 = -1e30f, v2 = -1e30f, md = 0.f;
+                            for (int v = 0; v < NVOCAB; ++v) {
+                                if (dbg_pair[v] > v1) { v1 = dbg_pair[v]; a1 = v; }
+                                if (dbg_pair[NVOCAB + v] > v2) { v2 = dbg_pair[NVOCAB + v]; a2 = v; }
+                                const float d0 = std::fabs(dbg_pair[v] - dbg_pair[NVOCAB + v]);
+                                if (d0 > md) md = d0;
+                            }
+                            if (a1 != a2) {
+                                ++tree_dup_bad;
+                                std::fprintf(stderr, "[TREE-DUP] MISMATCH pos=%d a1=%d v1=%.7g a2=%d v2=%.7g maxdiff=%.4g%c",
+                                             cur_pos, a1, (double) v1, a2, (double) v2, (double) md, (char) 10);
+                            } else if (tree_dup_chk <= 4) {
+                                std::fprintf(stderr, "[TREE-DUP] ok pos=%d argmax=%d maxdiff=%.4g%c",
+                                             cur_pos, a1, (double) md, (char) 10);
+                            }
+                        }
+                        bool hit_stop = false;
+                        for (;;) {
+                            const int pred = stages.back().h_greedy_ids[cu];
+                            int nx = -1;
+                            for (int k = 1; k < n; ++k) if (t_par[k] == cu && t_tok[k] == pred) { nx = k; break; }
+                            if (nx < 0) { bonus = pred; break; }
+                            t_path[np++] = nx; cu = nx;
+                            if (is_stop_tok(t_tok[nx])) { hit_stop = true; finish = "stop"; break; }
+                        }
+                        const int n_acc = np - 1;
+                        for (int k = 1; k < np; ++k) {
+                            ++generated; ++drafts_accepted;
+                            history.push_back(t_tok[t_path[k]]); sfx.append_one(t_tok[t_path[k]]);
+                            if (json_mode) { std::printf("TOK %d\n", t_tok[t_path[k]]); std::fflush(stdout); }
+                            else { std::printf(" %d", t_tok[t_path[k]]); std::fflush(stdout); }
+                        }
+                        if (!drafts.empty()) acc_ema = 0.7f * acc_ema + 0.3f * ((float) n_acc / (float) drafts.size());
+                        // The kernels leave the in-place recurrent state at the LAST window row, so even a
+                        // full-path acceptance must restore from the accepted node's snapshot.
+                        if (n > 1) { for (auto& stg : stages) stg.commit_window_state(cu, cur_pos + cu); }
+                        int acc_toks[MAX_W];
+                        for (int k = 0; k < np; ++k) acc_toks[k] = t_tok[t_path[k]];
+                        advance_ple_prev(acc_toks, np);
+                        for (int k = 0; k < np; ++k) state_tokens.push_back(acc_toks[k]);
+                        if (hit_stop || generated >= cfg.max_new || g_cancel_req) {
+                            if (g_cancel_req && !hit_stop) finish = "cancelled";
+                            break;
+                        }
+                        // The MTP catch-up wants the accepted rows' pre-head residuals in PATH order, not row
+                        // order. Stage through scratch rows [MAX_W, 2*MAX_W) so the gather cannot alias.
+                        {
+                            StageGpu& last = stages.back();
+                            CHECK(cudaSetDevice(last.dev));
+                            for (int k = np - 1; k >= 0; --k) {
+                                CHECK(cudaMemcpyAsync(last.R_pre_head.p + (size_t) (MAX_W + k) * HCD,
+                                                      last.R_pre_head.p + (size_t) t_path[k] * HCD,
+                                                      (size_t) HCD * 4, cudaMemcpyDeviceToDevice, last.stream));
+                            }
+                            for (int k = 0; k < np; ++k) {
+                                CHECK(cudaMemcpyAsync(last.R_pre_head.p + (size_t) k * HCD,
+                                                      last.R_pre_head.p + (size_t) (MAX_W + k) * HCD,
+                                                      (size_t) HCD * 4, cudaMemcpyDeviceToDevice, last.stream));
+                            }
+                        }
+                        unfed_cell0 = cur_pos;
+                        unfed_next.clear();
+                        // Accepted cells now sit at slots `cur_pos + t_path[k]`; compact them to
+                        // `cur_pos + k` so the KV ring stays position-contiguous for later queries.
+                        for (auto& stg : stages) stg.tree_kv_remap(t_path, np, cur_pos);
+                        if (cu != np - 1) ++tree_bfork;
+                        for (int k = 1; k < np; ++k) unfed_next.push_back(acc_toks[k]);
+                        unfed_next.push_back(bonus);
+                        cur_pos += np;
+                        cur_tok = bonus;
+                        tree_wins += 1; tree_nodes += n;
+                        continue;
+                    }
+                }
                 run_verify_window(win_toks.data(), W, cur_pos, true, true, fast_greedy, want_top16);
 
                 int n_acc = 0, bonus_tok = 0;
@@ -2180,6 +2590,19 @@ int main() {
                     }
                 }
                 const int acc_rows = std::min(W, 1 + n_acc);
+                if (df2_win_live) {
+                    // The target's real next token: row 0's argmax equals the accepted first draft when one was
+                    // accepted, otherwise it is the row-0 sample (bonus_tok). No extra hook inside the loop.
+                    df2_sampled0 = (n_acc >= 1 && W >= 2) ? win_toks[1] : bonus_tok;
+                    df2_slog.push_back(df2_win_pos0);
+                    df2_slog.push_back(df2_win_nnew);
+                    df2_slog.push_back(df2_win_anchor);
+                    df2_slog.push_back(df2_sampled0);
+                    if (std::getenv("WZY_DFLASH_SCORE") != nullptr && !df2_aemb_tmp.empty()) {
+                        df2_aemb.insert(df2_aemb.end(), df2_aemb_tmp.begin(), df2_aemb_tmp.end());
+                    }
+                    df2_win_live = false;
+                }
                 if (!drafts.empty()) {
                     const float win_acc = (float) n_acc / (float) drafts.size();
                     acc_ema = 0.7f * acc_ema + 0.3f * win_acc;
@@ -2408,6 +2831,76 @@ int main() {
             cur_tok = bonus_tok_b;
         }
 
+        // ---- DFlash2 scoring dump (WZY_DFLASH_SCORE=<file>): the whole run's taps + per-window ground truth,
+        // so tools/df2_score replays every window offline and reports the drafter's hit rate.
+        {
+            const char* sp = std::getenv("WZY_DFLASH_SCORE");
+            if (sp != nullptr && !df2_slog.empty()) {
+                std::FILE* f = std::fopen(sp, "wb");
+                if (f != nullptr) {
+                    const int32_t nwin = (int32_t) (df2_slog.size() / 4);
+                    const int32_t npos = cur_pos;
+                    const int32_t nmask = 8;
+                    std::fwrite("DF2S", 1, 4, f);
+                    const int32_t hdr[4] = {nwin, npos, NE, 0};
+                    std::fwrite(hdr, 4, 4, f);
+                    std::fwrite(df2_slog.data(), 4, df2_slog.size(), f);
+                    // per-window anchor embedding rows (8 rows each: anchor + 7 masks come from the drafter,
+                    // so only row 0 is window-specific; the rest is whatever the gather produced)
+                    std::fwrite(df2_aemb.data(), 4, df2_aemb.size(), f);
+                    // the whole tap ring, position by position, slot by slot
+                    std::vector<float> row((size_t) NE, 0.f);
+                    for (int pos = 0; pos < npos; ++pos) {
+                        for (int sl = 0; sl < 5; ++sl) {
+                            const int layer = 5 + 10 * sl;
+                            StageGpu& src = (layer < stages[1].l_begin) ? stages[0] : stages[1];
+                            CHECK(cudaSetDevice(src.dev));
+                            CHECK(cudaMemcpy(row.data(),
+                                             src.dflash_feat + (size_t) (((pos % src.dflash_ring) * 5) + sl) * NE,
+                                             (size_t) NE * 4, cudaMemcpyDeviceToHost));
+                            std::fwrite(row.data(), 4, (size_t) NE, f);
+                        }
+                    }
+                    // raw four-stream capture (only the first dflash_raw4_ring positions)
+                    {
+                        const int rring = stages[0].dflash_raw4_ring;
+                        const int rn = std::min(npos, rring);
+                        std::vector<float> rr((size_t) 5 * HCD, 0.f);
+                        for (int pos = 0; pos < rn; ++pos) {
+                            for (int sl = 0; sl < 5; ++sl) {
+                                const int layer = 5 + 10 * sl;
+                                StageGpu& src = (layer < stages[1].l_begin) ? stages[0] : stages[1];
+                                if (src.dflash_raw4 == nullptr) continue;
+                                float* dst = rr.data() + (size_t) sl * HCD;
+                                CHECK(cudaSetDevice(src.dev));
+                                CHECK(cudaMemcpy(dst,
+                                                 src.dflash_raw4 + (size_t) (((pos % rring) * 5) + sl) * HCD,
+                                                 (size_t) HCD * 4, cudaMemcpyDeviceToHost));
+                            }
+                            std::fwrite(rr.data(), 4, rr.size(), f);
+                        }
+                        // PLE deltas, then a 16-byte tail {rn_raw, hcd_raw, rn_ple, hcd_ple}
+                        {
+                            std::vector<float> pr((size_t) HCD, 0.f);
+                            StageGpu& psrc = (1 < stages[1].l_begin) ? stages[0] : stages[1];
+                            for (int pos = 0; pos < rn; ++pos) {
+                                if (psrc.dflash_ple4 != nullptr) {
+                                    CHECK(cudaSetDevice(psrc.dev));
+                                    CHECK(cudaMemcpy(pr.data(), psrc.dflash_ple4 + (size_t) (pos % rring) * HCD,
+                                                     (size_t) HCD * 4, cudaMemcpyDeviceToHost));
+                                }
+                                std::fwrite(pr.data(), 4, pr.size(), f);
+                            }
+                            const int32_t tail[4] = {rn, HCD, rn, HCD};
+                            std::fwrite(tail, 4, 4, f);
+                        }
+                    }
+                    std::fclose(f);
+                    std::fprintf(stderr, "[DF2] scoring dump: %d windows, %d positions -> %s%c", nwin, npos, sp,
+                                 (char) 10);
+                }
+            }
+        }
         const double dec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_dec0).count();
         long long lk1 = 0, vh1 = 0, pr1 = 0;
         for (const auto& s : stages) { lk1 += s.total_lookups; vh1 += s.total_vram_hits; pr1 += s.total_promotions; }
@@ -2419,6 +2912,12 @@ int main() {
                          prof_enq_ms, prof_s0_ms, prof_s1_ms, prof_mtp_ms,
                          prof_enq_ms / prof_wins, prof_s0_ms / prof_wins, prof_s1_ms / prof_wins, prof_mtp_ms / prof_wins,
                          prof_stage_ms / prof_wins, hit_rate * 100.0, dpr, (char) 10);
+        }
+        if (wzy_tree > 0) {
+            std::fprintf(stderr, "[TREE] wins=%lld nodes=%lld (%.2f nodes/win) bfork=%lld of %d total wins%c",
+                         tree_wins, tree_nodes,
+                         tree_wins > 0 ? (double) tree_nodes / (double) tree_wins : 0.0, tree_bfork, prof_wins, (char) 10);
+            std::fprintf(stderr, "[TREE-DUP] checked=%lld mismatch=%lld%c", tree_dup_chk, tree_dup_bad, (char) 10);
         }
         if (json_mode) {
             std::printf("DONE {\"generated\":%d,\"prompt_tokens\":%d,\"reused\":%d,\"prompt_ms\":%.2f,\"decode_ms\":%.2f,\"decode_tps\":%.2f,\"draft_n\":%lld,\"draft_accepted\":%lld,\"vram_hit\":%.4f,\"promoted\":%lld,\"restored_park\":%d,\"parked_tokens\":%d,\"active_tokens\":%d,\"finish\":\"%s\"}\n",

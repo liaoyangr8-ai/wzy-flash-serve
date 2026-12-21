@@ -402,6 +402,60 @@ __global__ void mtp_head_finalize(const float* __restrict__ blk_max, const int* 
     }
 }
 
+// Tree verify (README 11): the runner-up draft token at the SAME position, i.e. the root of a second
+// candidate branch. Only an argmax excluding `*excl_tok` is needed (no softmax), and an approximate
+// runner-up can only lower acceptance -- verification stays exact, so this can never change the output.
+__global__ void mtp_head_top2_part1(const float* __restrict__ logits, int n, const int* __restrict__ dvocab,
+                                    const int* __restrict__ excl_tok,
+                                    float* __restrict__ blk_max, int* __restrict__ blk_idx) {
+    const int bid = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31, warp = tid >> 5;
+    const int excl = (excl_tok != nullptr) ? *excl_tok : -1;
+    float bv = -1e30f;
+    int bi = 0;
+    for (int i = bid * blockDim.x + tid; i < n; i += gridDim.x * blockDim.x) {
+        const int tok = (dvocab != nullptr) ? dvocab[i] : i;
+        if (tok == excl) continue;
+        const float v = logits[i];
+        if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
+    }
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+        const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    __shared__ float sv[8];
+    __shared__ int si[8];
+    if (lane == 0) { sv[warp] = bv; si[warp] = bi; }
+    __syncthreads();
+    if (warp == 0) {
+        bv = (lane < 8) ? sv[lane] : -1e30f;
+        bi = (lane < 8) ? si[lane] : 0;
+        #pragma unroll
+        for (int o = 4; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (lane == 0) { blk_max[bid] = bv; blk_idx[bid] = bi; }
+    }
+}
+
+__global__ void mtp_head_top2_finalize(const float* __restrict__ blk_max, const int* __restrict__ blk_idx,
+                                       int n_blks, const int* __restrict__ dvocab, int* __restrict__ out_tok_id) {
+    if (threadIdx.x != 0) return;
+    float bv = -1e30f;
+    int bi = 0;
+    for (int k = 0; k < n_blks; ++k) {
+        const float v = blk_max[k];
+        const int i = blk_idx[k];
+        if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
+    }
+    *out_tok_id = (dvocab != nullptr) ? dvocab[bi] : bi;
+}
+
 struct MtpEngine {
     bool enabled = false;
     int dev = 1;
@@ -444,6 +498,7 @@ struct MtpEngine {
 
     // Scratch for up to MAX_MTP_B = 64 catch-up cells & 1-step draft chain
     static constexpr int MAX_B = 64;
+    int max_b = MAX_B;   // scratch rows actually allocated (batch sessions only need <= MAX_W + 1)
     Dev emb, en, e2, Rin, hn, h2, R_cur;
     Dev xn, lo, mixed, inj, inj2, qg, kk, vv, attn, bo;
     Dev slog, sids, swts, sff, sup, tmp_ff, sshared, sgate, ffact, parts, comb, sample, head_logits;
@@ -456,6 +511,7 @@ struct MtpEngine {
     int *d_blk_idx = nullptr;
     int *d_out_tok = nullptr, *h_out_tok = nullptr;
     float *d_out_prob = nullptr, *h_out_prob = nullptr;
+    int *d_out_tok2 = nullptr, *h_out_tok2 = nullptr;   // tree verify: runner-up draft token
 
     cudaGraphExec_t step1_exec = nullptr; // captured 1-row full draft step!
 
@@ -596,25 +652,39 @@ struct MtpEngine {
             return false;
         }
 
-        // Allocate KV ring & scratch
+        alloc_state(st, MAX_B);
+
+        enabled = true;
+        std::fprintf(stderr, "[wzy-mtp] Loaded MTP drafter on GPU%d: 512 Q2_0 experts resident + %d CJK draft vocab (%.1f MiB)\n",
+                     dev, n_dvocab, (double) (n_dvocab * row_b) / 1048576.0);
+        return true;
+    }
+
+    // Per-session state allocation. The 512 resident Q2_0 experts, the Q8 dense weights and the
+    // 114,452-row draft head are SHARED (see share_weights_from); only the KV ring, the scratch rows
+    // and the graph exec are per session, because two drafters must never share a KV ring or a stream.
+    void alloc_state(cudaStream_t st, int mb = MAX_B) {
+        stream = st;
+        max_b = mb;
+        CHECK(cudaSetDevice(dev));
         CHECK(cudaMalloc(&vk_q, (size_t) MTP_KV_RING * KVD));
         CHECK(cudaMalloc(&vv_q, (size_t) MTP_KV_RING * KVD));
         CHECK(cudaMalloc(&vk_s, (size_t) MTP_KV_RING * KV_SC_PER_CELL * 2));
         CHECK(cudaMalloc(&vv_s, (size_t) MTP_KV_RING * KV_SC_PER_CELL * 2));
 
-        emb = alloc0(MAX_B * NE); en = alloc0(MAX_B * NE); e2 = alloc0(MAX_B * NE);
-        Rin = alloc0(MAX_B * HCD); hn = alloc0(MAX_B * HCD); h2 = alloc0(MAX_B * HCD); R_cur = alloc0(MAX_B * HCD);
-        xn = alloc0(MAX_B * HCD); lo = alloc0(MAX_B * HCLR); mixed = alloc0(MAX_B * NE);
-        inj = alloc0(MAX_B * HC); inj2 = alloc0(MAX_B * HC);
-        qg = alloc0(2 * QD); kk = alloc0(MAX_B * KVD); vv = alloc0(MAX_B * KVD);
+        emb = alloc0(max_b * NE); en = alloc0(max_b * NE); e2 = alloc0(max_b * NE);
+        Rin = alloc0(max_b * HCD); hn = alloc0(max_b * HCD); h2 = alloc0(max_b * HCD); R_cur = alloc0(max_b * HCD);
+        xn = alloc0(max_b * HCD); lo = alloc0(max_b * HCLR); mixed = alloc0(max_b * NE);
+        inj = alloc0(max_b * HC); inj2 = alloc0(max_b * HC);
+        qg = alloc0(2 * QD); kk = alloc0(max_b * KVD); vv = alloc0(max_b * KVD);
         attn = alloc0(QD); bo = alloc0(NE);
         slog = alloc0(NEXP); sids = alloc0(TOPK); swts = alloc0(TOPK);
         sff = alloc0(NFF); sup = alloc0(NFF); tmp_ff = alloc0(NFF); sshared = alloc0(NE); sgate = alloc0(1);
         ffact = alloc0(TOPK * NFF); parts = alloc0(TOPK * NE); comb = alloc0(NE);
         sample = alloc0(NE); head_logits = alloc0(n_dvocab);
 
-        CHECK(cudaMalloc(&xq32, MAX_B * HC * QD));
-        CHECK(cudaMalloc(&xs32, (MAX_B * HC * QD / 32 + 16) * 4));
+        CHECK(cudaMalloc(&xq32, max_b * HC * QD));
+        CHECK(cudaMalloc(&xs32, (max_b * HC * QD / 32 + 16) * 4));
         CHECK(cudaMalloc(&dq32, TOPK * NFF));
         CHECK(cudaMalloc(&ds32, (TOPK * NFF / 32 + 8) * 4));
 
@@ -622,7 +692,7 @@ struct MtpEngine {
         CHECK(cudaHostAlloc(&h_pos, 8, cudaHostAllocPortable));
         CHECK(cudaMalloc(&d_kv_floor, 4));
         CHECK(cudaMemset(d_kv_floor, 0, 4));
-        CHECK(cudaHostAlloc(&h_emb_stage, MAX_B * NE * 4, cudaHostAllocPortable));
+        CHECK(cudaHostAlloc(&h_emb_stage, max_b * NE * 4, cudaHostAllocPortable));
         CHECK(cudaMalloc(&d_blk_max, 128 * 4));
         CHECK(cudaMalloc(&d_blk_sum, 128 * 4));
         CHECK(cudaMalloc(&d_best_logit, 4));
@@ -631,11 +701,31 @@ struct MtpEngine {
         CHECK(cudaMalloc(&d_out_prob, 4));
         CHECK(cudaHostAlloc(&h_out_tok, 4, cudaHostAllocPortable));
         CHECK(cudaHostAlloc(&h_out_prob, 4, cudaHostAllocPortable));
+        CHECK(cudaMalloc(&d_out_tok2, 4));
+        CHECK(cudaHostAlloc(&h_out_tok2, 4, cudaHostAllocPortable));
+        CHECK(cudaMemset(h_emb_stage, 0, (size_t) max_b * NE * 4));
+    }
 
-        enabled = true;
-        std::fprintf(stderr, "[wzy-mtp] Loaded MTP drafter on GPU%d: 512 Q2_0 experts resident + %d CJK draft vocab (%.1f MiB)\n",
-                     dev, n_dvocab, (double) (n_dvocab * row_b) / 1048576.0);
-        return true;
+    // Copy the shared weight handles from the instance that loaded them. Everything the draft kernels
+    // read that is NOT per-session state: dense Q8/Bf weights, the 512 Q2_0 expert blobs, the draft head
+    // subset and its id map, the UVA embedding table pointer.
+    void share_weights_from(const MtpEngine& o) {
+        dev = o.dev;
+        enabled = o.enabled;
+        n_dvocab = o.n_dvocab;
+        d_emb_table = o.d_emb_table;
+        fc_emb = o.fc_emb; fc_hid = o.fc_hid; q_proj = o.q_proj; k_proj = o.k_proj; v_proj = o.v_proj;
+        o_proj = o.o_proj; sh_gate = o.sh_gate; sh_up = o.sh_up; sh_down = o.sh_down;
+        pre_norm_emb = o.pre_norm_emb; pre_norm_hid = o.pre_norm_hid;
+        q_norm = o.q_norm; k_norm = o.k_norm;
+        ahc_norm = o.ahc_norm; mhc_norm = o.mhc_norm; mix_norm = o.mix_norm;
+        ahc_down = o.ahc_down; ahc_up = o.ahc_up; mhc_down = o.mhc_down; mhc_up = o.mhc_up;
+        mix_down = o.mix_down; mix_up = o.mix_up;
+        ahc_inj = o.ahc_inj; mhc_inj = o.mhc_inj;
+        router_w = o.router_w; sh_gate_inp = o.sh_gate_inp;
+        d_experts = o.d_experts;
+        d_head = o.d_head;
+        d_dvocab = o.d_dvocab;
     }
 
     void reset_kv() {
@@ -730,6 +820,11 @@ struct MtpEngine {
         mtp_head_finalize<<<1, 128, 0, stream>>>(d_blk_max, d_blk_idx, d_blk_sum, 128, d_dvocab, d_out_tok, d_out_prob);
         CHECK(cudaMemcpyAsync(h_out_tok, d_out_tok, 4, cudaMemcpyDeviceToHost, stream));
         CHECK(cudaMemcpyAsync(h_out_prob, d_out_prob, 4, cudaMemcpyDeviceToHost, stream));
+        // Tree verify: runner-up at this same position (reuses the block scratch, already consumed above).
+        mtp_head_top2_part1<<<128, 256, 0, stream>>>(head_logits.p, n_dvocab, d_dvocab, d_out_tok,
+                                                    d_blk_max, d_blk_idx);
+        mtp_head_top2_finalize<<<1, 32, 0, stream>>>(d_blk_max, d_blk_idx, 128, d_dvocab, d_out_tok2);
+        CHECK(cudaMemcpyAsync(h_out_tok2, d_out_tok2, 4, cudaMemcpyDeviceToHost, stream));
     }
 
     void capture_step1(const Dev& cos_tab, const Dev& sin_tab) {

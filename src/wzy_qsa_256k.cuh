@@ -50,10 +50,13 @@ static inline void build_rope_cos_sin_host(int max_ctx, float theta, float* h_co
 __global__ void fused_head_norm_rope_multi(float* __restrict__ data, const float* __restrict__ gamma,
                                            const float* __restrict__ cos_tab, const float* __restrict__ sin_tab,
                                            const int* __restrict__ base_pos_dev,
-                                           int heads, int hd, int head_stride, int row_stride, float eps) {
+                                           int heads, int hd, int head_stride, int row_stride, float eps,
+                                           const int* __restrict__ pos_arr = nullptr) {
     const int h = blockIdx.x;
     const int t = blockIdx.y;
-    const int pos = (*base_pos_dev) + t;
+    // Tree verify (README 11): each row carries its own LOGICAL position, because two sibling nodes sit
+    // at the same depth and must therefore share one RoPE axis. `pos_arr == nullptr` keeps `base + t`.
+    const int pos = (pos_arr != nullptr) ? pos_arr[t] : ((*base_pos_dev) + t);
     float* p = data + (size_t) t * row_stride + (size_t) h * head_stride;
 
     float ss = 0.f;
@@ -411,7 +414,7 @@ __global__ void qsa_attend_int8_sparse_multi(
     const signed char* __restrict__ hk_q, const unsigned short* __restrict__ hk_s,
     const signed char* __restrict__ hv_q, const unsigned short* __restrict__ hv_s,
     const int* __restrict__ sel_ids, const int* __restrict__ base_pos_dev,
-    float* __restrict__ out, int ring_cap) {
+    float* __restrict__ out, int ring_cap, const unsigned int* __restrict__ win_mask = nullptr) {
     __shared__ float sc[IDX_TOPK]; // 2048 * 4 = 8 KB shared memory!
     __shared__ float qsh[HD];      // 256 * 4 = 1 KB shared memory!
     __shared__ float wr[8];
@@ -423,11 +426,18 @@ __global__ void qsa_attend_int8_sparse_multi(
     const int head_off = kv_head * HD;
     const int sc_off = kv_head * (HD / KV_GRP); // 0 or 4
 
-    const int cur_pos = (*base_pos_dev) + qi;
-    const int n_kv = cur_pos + 1;
+    const int win_b = (*base_pos_dev);
+    const int cur_pos = win_b + qi;
+    // Linear: query row `qi` sees cells 0..cur_pos. Tree: the window's rows occupy consecutive slots
+    // [win_b, win_b + T) and EVERY written cell is a candidate; visibility is then decided per query
+    // row by `win_mask` (bit j = window row j is on this row's ancestor path). Sibling/uncle rows are
+    // masked to -inf below, which makes the softmax weight exactly 0.
+    const bool is_tree = (win_mask != nullptr);
+    const int n_kv = is_tree ? (win_b + (int) gridDim.y) : (cur_pos + 1);
+    const unsigned int wmask = is_tree ? win_mask[qi] : 0u;
+
     const int width = min(n_kv, IDX_TOPK);
     const int max_written_n_kv = max(n_kv, (*base_pos_dev) + (int) gridDim.y);
-
     const float* qrow = qg + ((size_t) qi * QH + h) * (2 * HD);
     qsh[tid] = qrow[tid];
     __syncthreads();
@@ -457,7 +467,8 @@ __global__ void qsa_attend_int8_sparse_multi(
         const float part = dh2f(ks[g_lane]) * (
               (float) kv0.x * qf0.x + (float) kv0.y * qf0.y + (float) kv0.z * qf0.z + (float) kv0.w * qf0.w
             + (float) kv1.x * qf1.x + (float) kv1.y * qf1.y + (float) kv1.z * qf1.z + (float) kv1.w * qf1.w);
-        const float s = dwsum(part) * inv_sqrt_hd;
+        float s = dwsum(part) * inv_sqrt_hd;
+        if (is_tree && p >= win_b && ((wmask >> (p - win_b)) & 1u) == 0u) s = -1e30f;
         if (lane == 0) {
             sc[idx] = s;
             local_max = fmaxf(local_max, s);

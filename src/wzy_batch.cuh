@@ -36,9 +36,17 @@ struct Session {
     std::vector<int> img_start, img_count;
 
     uint32_t base_seq[2] = {0, 0};   // cold-expert sequence base captured before each record_forward
+    // Stage A handshake state is PER SESSION. A stage is shared by up to 4 sessions running on 4
+    // independent streams; a single stage-level d_epoch scalar lets one stream's in-stream bump
+    // advance another stream's kernels, so ready_seq != want and the host spins forever.
+    uint32_t seq_base[2] = {0, 0};   // host mirror of this session's epoch (per stage)
+    unsigned int* d_epoch[2] = {nullptr, nullptr};   // device epoch, bumped in-stream by this session
 
     cudaStream_t st[2] = {nullptr, nullptr};
     cudaEvent_t ev[2] = {nullptr, nullptr};
+    // Per-session CUDA graph caches (one per stage). A captured exec bakes in THIS session's pointers, so
+    // every session captures its own copy of each decode shape; captured once, replayed forever.
+    std::vector<std::pair<unsigned long long, cudaGraphExec_t>> graph_execs[2];
 
     // Host staging (pinned / mapped). Per session: async H2D of h_emb must not be clobbered by the
     // next session's staging, so these cannot be shared. h_emb/h_ple hold up to MAX_W rows because the
@@ -96,6 +104,21 @@ struct Session {
     int* dslots[2] = {nullptr, nullptr};
     int* mkey[2] = {nullptr, nullptr};
     int* dmisses[2] = {nullptr, nullptr};
+
+    // ---- speculative (MTP) decode ----
+    // Per-session drafter: the Q8 dense weights / 512 Q2_0 experts / draft head are SHARED, but the
+    // 1024-cell KV ring, the scratch rows and the captured step graph are per session (a KV ring can
+    // never be shared, and a graph exec bakes in this session's pointers).
+    MtpEngine mtp;
+    Dev conv_snaps[2], ssm_snaps[2], ple_snaps[2];
+    Dev idx_tail_snaps[2], idx_dead_snaps[2], idx_pool_snaps[2];
+    int snap_rows = 0;              // rows of per-step state snapshot kept per stage (W - 1)
+    int mtp_cell0 = 0;              // first confirmed cell not yet fed to the drafter
+    std::vector<int> mtp_next;      // its confirmed next tokens
+    std::vector<int> win_toks;      // current verify window: [cur_tok] + drafts
+    int win_w = 1;
+    int ple_pre[2] = {-1, -1};      // ple_prev before the window (restored after partial acceptance)
+    long long drafts_offered = 0, drafts_accepted = 0;
 };
 
 static inline Dev wzy_dev(size_t n) {
@@ -120,7 +143,7 @@ static inline void* wzy_bytes(size_t n) {
 
 // VRAM a single session needs on one stage, in bytes. Used to clamp the session count to what fits
 // after the expert cache has been sized (WZY_LEAVE_MIB must hold this much back per session).
-static size_t session_vram_bytes(const StageGpu& stg, int ctx_max) {
+static size_t session_vram_bytes(const StageGpu& stg, int ctx_max, int snap_rows) {
     const size_t RW = MAX_W;
     // The Tensor-Core prefill path scores `(p_start + B) / IDX_BLK + 4` blocks, which is 2 more than
     // the decode path's `ctx_max / IDX_BLK + 2` clamp; size the pool for the larger of the two.
@@ -137,6 +160,14 @@ static size_t session_vram_bytes(const StageGpu& stg, int ctx_max) {
     b += (size_t) IDX_TOPK * RW * sizeof(int) + RW * sizeof(int);                      // sel_ids / sel_cnt
     b += (size_t) NVOCAB * sizeof(float);                                              // logits row
     b += (size_t) HCD * PLE_HIST * sizeof(float);                                      // PLE history
+
+    // Speculative verify snapshots: `snap_rows` rows of GDN conv/SSM/PLE/indexer state per layer.
+    b += (size_t) stg.n_gdn * snap_rows * QKV * 3 * sizeof(float);
+    b += (size_t) stg.n_gdn * snap_rows * VH * ST * ST * sizeof(float);
+    b += (size_t) snap_rows * HCD * PLE_HIST * sizeof(float);
+    b += (size_t) stg.n_qsa * snap_rows * ((IDX_BLK - 1) * IDX_DIM + IDX_DIM + 2 * IDX_DIM) * sizeof(float);
+    // Per-session MTP drafter: 1024-cell KV ring + MAX_W+1 scratch rows + one captured step graph.
+    if (snap_rows > 0) b += (size_t) 96 << 20;
 
     // Row-major scratch, RW rows (decode uses 1, short prefill uses up to MAX_W)
     const size_t row_floats =
@@ -173,6 +204,15 @@ static void session_alloc(StageGpu& stg, Session& S, int si, int ctx_max) {
     }
     if (stg.has_ple) S.ple_hist[si] = wzy_dev0((size_t) HCD * PLE_HIST);
 
+    // Speculative verify snapshots (see session_vram_bytes)
+    const int sr = std::max(0, S.snap_rows);   // 0 => no speculative snapshots allocated (plain decode)
+    S.conv_snaps[si] = wzy_dev0((size_t) stg.n_gdn * sr * QKV * 3);
+    S.ssm_snaps[si] = wzy_dev0((size_t) stg.n_gdn * sr * VH * ST * ST);
+    if (stg.has_ple) S.ple_snaps[si] = wzy_dev0((size_t) sr * HCD * PLE_HIST);
+    S.idx_tail_snaps[si] = wzy_dev0((size_t) stg.n_qsa * sr * (IDX_BLK - 1) * IDX_DIM);
+    S.idx_dead_snaps[si] = wzy_dev0((size_t) stg.n_qsa * sr * IDX_DIM);
+    S.idx_pool_snaps[si] = wzy_dev0((size_t) stg.n_qsa * sr * 2 * IDX_DIM);
+
     S.vk_q[si] = (signed char*) wzy_bytes((size_t) n_qsa * KV_VRAM_RING * KVD);
     S.vv_q[si] = (signed char*) wzy_bytes((size_t) n_qsa * KV_VRAM_RING * KVD);
     S.vk_s[si] = (unsigned short*) wzy_bytes((size_t) n_qsa * KV_VRAM_RING * KV_SC_PER_CELL * sizeof(unsigned short));
@@ -187,6 +227,8 @@ static void session_alloc(StageGpu& stg, Session& S, int si, int ctx_max) {
 
     CHECK(cudaMalloc(&S.dpos[si], sizeof(int)));
     CHECK(cudaMemset(S.dpos[si], 0, sizeof(int)));
+    CHECK(cudaMalloc((void**) &S.d_epoch[si], 4));
+    CHECK(cudaMemset(S.d_epoch[si], 0, 4));
 
     // Scratch: up to MAX_W rows. Decode feeds one row, but the short-prompt prefill path pushes up to
     // MAX_W tokens through the same kernels, so every row-major buffer must be sized for MAX_W.
@@ -224,7 +266,7 @@ static void session_alloc(StageGpu& stg, Session& S, int si, int ctx_max) {
     S.parts[si] = wzy_dev0((size_t) TOPK * NE * RW);
     S.ffact[si] = wzy_dev0((size_t) TOPK * NFF * RW);
     S.exsc[si] = wzy_dev0((size_t) TOPK * 3 * RW);
-    S.hlogits[si] = wzy_dev0((size_t) NVOCAB);
+    S.hlogits[si] = wzy_dev0((size_t) NVOCAB * MAX_W);   // window rows for speculative verify
 
     if (stg.has_ple) {
         S.ple_q[si] = wzy_dev0((size_t) HCD * RW);
@@ -255,10 +297,10 @@ static void session_alloc(StageGpu& stg, Session& S, int si, int ctx_max) {
     CHECK(cudaHostAlloc((void**) &S.h_emb, (size_t) MAX_W * NE * sizeof(float), cudaHostAllocPortable));
     CHECK(cudaHostAlloc((void**) &S.h_ple, (size_t) MAX_W * NE * sizeof(float), cudaHostAllocPortable));
     CHECK(cudaHostAlloc((void**) &S.h_pos, sizeof(int), cudaHostAllocPortable));
-    CHECK(cudaHostAlloc((void**) &S.h_logits, (size_t) NVOCAB * sizeof(float), cudaHostAllocPortable));
+    CHECK(cudaHostAlloc((void**) &S.h_logits, (size_t) MAX_W * NVOCAB * sizeof(float), cudaHostAllocPortable));
     std::memset(S.h_emb, 0, (size_t) MAX_W * NE * sizeof(float));
     std::memset(S.h_ple, 0, (size_t) MAX_W * NE * sizeof(float));
-    std::memset(S.h_logits, 0, (size_t) NVOCAB * sizeof(float));
+    std::memset(S.h_logits, 0, (size_t) MAX_W * NVOCAB * sizeof(float));
     *S.h_pos = 0;
 
     CHECK(cudaHostAlloc((void**) &S.h_greedy, (size_t) MAX_W * sizeof(int),
@@ -292,19 +334,23 @@ static void session_bind(StageGpu& stg, Session& S, int si) {
     stg.stream = S.st[si];
     cublasSetStream(stg.cublas, stg.stream);
     stg.dpos = S.dpos[si];
+    stg.d_epoch = S.d_epoch[si];      // per-session handshake epoch
+    stg.graph_execs_cur = &S.graph_execs[si];   // graphs are per session (pointers differ per slot)
+    stg.seq_base = S.seq_base[si];    // per-session host mirror
+    stg.cold_seq = S.seq_base[si];
 
     for (int l = 0; l < 48; ++l) {
         stg.conv[l] = S.conv[si][l];
         stg.ssm[l] = S.ssm[si][l];
     }
-    // Snapshots belong to the speculative verify path; the batch engine decodes one row per step and
-    // never commits a window, so leaving them null turns any accidental use into a loud failure.
-    stg.conv_snaps.p = nullptr;
-    stg.ssm_snaps.p = nullptr;
-    stg.ple_snaps.p = nullptr;
-    stg.idx_tail_snaps.p = nullptr;
-    stg.idx_dead_snaps.p = nullptr;
-    stg.idx_pool_snaps.p = nullptr;
+    // Speculative verify snapshots are per session, sized for this session's window depth.
+    stg.snap_rows = std::max(0, S.snap_rows);
+    stg.conv_snaps = S.conv_snaps[si];
+    stg.ssm_snaps = S.ssm_snaps[si];
+    stg.ple_snaps = S.ple_snaps[si];
+    stg.idx_tail_snaps = S.idx_tail_snaps[si];
+    stg.idx_dead_snaps = S.idx_dead_snaps[si];
+    stg.idx_pool_snaps = S.idx_pool_snaps[si];
 
     stg.vk_q = S.vk_q[si];
     stg.vv_q = S.vv_q[si];

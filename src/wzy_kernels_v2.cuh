@@ -4,6 +4,7 @@
 #include <cuda_runtime.h>
 #include <cmath>
 #include <cstdint>
+
 #include "wzy_shapes.cuh"    // P1b: every shape is a -D-overridable macro; defaults = Flash-Next
 
 static constexpr int NE = WZY_NE, HC = WZY_HC, HCLR = WZY_HCLR, HCD = WZY_HCD;
@@ -834,7 +835,7 @@ __global__ void gr_write_multi(float* __restrict__ R, const float* __restrict__ 
 __global__ void __launch_bounds__(128) fused_gdn_conv_l2_multi(
     float* __restrict__ hist, const float* __restrict__ qkv, const float* __restrict__ kW,
     float* __restrict__ h_out, int C, int qk_heads, float eps, int T,
-    float* __restrict__ hist_snaps = nullptr) {
+    float* __restrict__ hist_snaps = nullptr, const int* __restrict__ parent = nullptr) {
     __shared__ float part[4];
     const int grp = blockIdx.x;          // 0 .. C/128 - 1 (80 blocks)
     const int c = grp * 128 + threadIdx.x;
@@ -842,6 +843,10 @@ __global__ void __launch_bounds__(128) fused_gdn_conv_l2_multi(
     const float w0 = kW[c * 4 + 0], w1 = kW[c * 4 + 1], w2 = kW[c * 4 + 2], w3 = kW[c * 4 + 3];
 
     for (int t = 0; t < T; ++t) {
+        if (parent != nullptr && hist_snaps != nullptr && parent[t] != t - 1) {
+            const float* hs = hist_snaps + (size_t) parent[t] * C * 3 + c * 3;   // tree: load parent node
+            v0 = hs[0]; v1 = hs[1]; v2 = hs[2];
+        }
         const float x = qkv[(size_t) t * C + c];
         const float sum = v0 * w0 + v1 * w1 + v2 * w2 + x * w3;
         v0 = v1; v1 = v2; v2 = x;
@@ -911,7 +916,7 @@ __global__ void __launch_bounds__(512) fused_gdn_step_norm_multi(
     const float* __restrict__ decay, const float* __restrict__ bt,
     const float* __restrict__ z, const float* __restrict__ gamma, float eps,
     float* __restrict__ y_out, int hk, int hv, int T,
-    float* __restrict__ state_snaps = nullptr) {
+    float* __restrict__ state_snaps = nullptr, const int* __restrict__ parent = nullptr) {
     __shared__ float sk[128], sq[128];
     __shared__ float red_kv[4][128], red_o[4][128];
     __shared__ float wsum[4];
@@ -932,6 +937,12 @@ __global__ void __launch_bounds__(512) fused_gdn_step_norm_multi(
     const float gm = gamma[col];
 
     for (int t = 0; t < T; ++t) {
+        if (parent != nullptr && state_snaps != nullptr && parent[t] != t - 1) {
+            const float* ps = state_snaps + (size_t) parent[t] * (128 * hv * 128)
+                            + ((size_t) (rg * 32) * hv + head) * 128 + col;          // tree: load parent node
+            #pragma unroll
+            for (int r = 0; r < 32; ++r) s[r] = ps[r * row_stride];
+        }
         const float* ht = h_qkv + (size_t) t * C;
         if (tid < 128) {
             sq[tid] = ht[qh * 128 + tid];
@@ -989,9 +1000,11 @@ __global__ void __launch_bounds__(512) fused_gdn_step_norm_multi(
 // ==================================================================
 __global__ void router_top10_fast_multi(const float* __restrict__ logits, int* __restrict__ ids,
                                         float* __restrict__ wts,
-                                        const unsigned short* __restrict__ sg_w,
-                                        const float* __restrict__ sg_x, float* __restrict__ sg_out,
-                                        int sg_cols) {
+                                        float* __restrict__ extra_v = nullptr, int* __restrict__ extra_i = nullptr,
+                                        float* __restrict__ extra_s = nullptr, int extra_n = 0) {
+    // compatibility shim: newer call sites pass optional output buffers; all current callers
+    // pass nullptr/0, so they stay unused here.
+    (void) extra_v; (void) extra_i; (void) extra_s; (void) extra_n;
     const int t = blockIdx.x;
     const float* x = logits + (size_t) t * NEXP;
     int* out_id = ids + (size_t) t * TOPK;
@@ -1033,28 +1046,6 @@ __global__ void router_top10_fast_multi(const float* __restrict__ logits, int* _
     sp[tid + 256] = e1 * inv_s;
     __syncthreads();
 
-    // F1b: warp 1 is idle from here on -- it computes the rows=1 shared-expert gate dot product with
-    // the exact gemm_bf16_t rows=1 accumulation order (bit-identical), saving one launch per layer.
-    if (warp == 1 && sg_w != nullptr) {
-        const uint4* w4 = (const uint4*) sg_w;
-        const float* xt = sg_x + (size_t) t * sg_cols;
-        const int n8 = sg_cols / 8;
-        float acc = 0.f;
-        for (int j = lane; j < n8; j += 32) {
-            const uint4 wv = __ldg(w4 + j);
-            const float w0 = __uint_as_float(wv.x << 16), w1 = __uint_as_float(wv.x & 0xffff0000u);
-            const float w2 = __uint_as_float(wv.y << 16), w3 = __uint_as_float(wv.y & 0xffff0000u);
-            const float w4f = __uint_as_float(wv.z << 16), w5 = __uint_as_float(wv.z & 0xffff0000u);
-            const float w6 = __uint_as_float(wv.w << 16), w7 = __uint_as_float(wv.w & 0xffff0000u);
-            const float4 xa = *(const float4*) (xt + j * 8);
-            const float4 xb = *(const float4*) (xt + j * 8 + 4);
-            acc += w0 * xa.x + w1 * xa.y + w2 * xa.z + w3 * xa.w
-                 + w4f * xb.x + w5 * xb.y + w6 * xb.z + w7 * xb.w;
-        }
-        acc = dwsum(acc);
-        if (lane == 0) sg_out[t] = acc;
-    }
-
     // Warp 0 performs 10 parallel warp-wide argmax passes over the 512 probabilities in shared memory!
     if (warp == 0) {
         float wsum10 = 0.f;
@@ -1086,6 +1077,140 @@ __global__ void router_top10_fast_multi(const float* __restrict__ logits, int* _
             const float sc = fmaxf(wsum10, 6.103515625e-05f);
             #pragma unroll
             for (int k = 0; k < TOPK; ++k) out_w[k] /= sc;
+        }
+    }
+}
+
+
+// ==================================================================
+// F1 (README 7.16): router gate gemm + shared-expert gate gemm + top-10 router in ONE launch.
+// Grid = T blocks x 512 threads (16 warps); warp w computes expert rows w, w+16, ... with the SAME
+// lane-strided accumulation order as gemm_bf16_t (bit-identical logits), warp 0 also reproduces the
+// rows=1 sgate dot product, then the first 8 warps run the router_top10 softmax/argmax verbatim
+// over the shared logits.
+// ==================================================================
+__global__ void router_gate_top10_fused(const unsigned short* __restrict__ Wg,
+                                        const unsigned short* __restrict__ Ws,
+                                        const float* __restrict__ x,
+                                        float* __restrict__ slog,
+                                        float* __restrict__ sgate,
+                                        int* __restrict__ ids, float* __restrict__ wts,
+                                        int cols) {
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;            // 512 threads
+    const int lane = tid & 31, warp = tid >> 5;
+    const int NW = blockDim.x >> 5;         // 16
+    const float* xt = x + (size_t) t * cols;
+    const int n8 = cols / 8;
+
+    __shared__ float sp[NEXP];
+    __shared__ float wr[8];
+    __shared__ float sg1;
+
+    for (int e = warp; e < NEXP; e += NW) {
+        const uint4* w4 = (const uint4*) (Wg + (size_t) e * cols);
+        float acc = 0.f;
+        for (int j = lane; j < n8; j += 32) {
+            const uint4 wv = __ldg(w4 + j);
+            const float w0 = __uint_as_float(wv.x << 16), w1 = __uint_as_float(wv.x & 0xffff0000u);
+            const float w2 = __uint_as_float(wv.y << 16), w3 = __uint_as_float(wv.y & 0xffff0000u);
+            const float w4f = __uint_as_float(wv.z << 16), w5 = __uint_as_float(wv.z & 0xffff0000u);
+            const float w6 = __uint_as_float(wv.w << 16), w7 = __uint_as_float(wv.w & 0xffff0000u);
+            const float4 xa = *(const float4*) (xt + j * 8);
+            const float4 xb = *(const float4*) (xt + j * 8 + 4);
+            acc += w0 * xa.x + w1 * xa.y + w2 * xa.z + w3 * xa.w
+                 + w4f * xb.x + w5 * xb.y + w6 * xb.z + w7 * xb.w;
+        }
+        acc = dwsum(acc);
+        if (lane == 0) sp[e] = acc;
+    }
+    if (warp == 0) {   // rows=1 sgate dot, same order as gemm_bf16_t
+        const uint4* w4 = (const uint4*) Ws;
+        float acc = 0.f;
+        for (int j = lane; j < n8; j += 32) {
+            const uint4 wv = __ldg(w4 + j);
+            const float w0 = __uint_as_float(wv.x << 16), w1 = __uint_as_float(wv.x & 0xffff0000u);
+            const float w2 = __uint_as_float(wv.y << 16), w3 = __uint_as_float(wv.y & 0xffff0000u);
+            const float w4f = __uint_as_float(wv.z << 16), w5 = __uint_as_float(wv.z & 0xffff0000u);
+            const float w6 = __uint_as_float(wv.w << 16), w7 = __uint_as_float(wv.w & 0xffff0000u);
+            const float4 xa = *(const float4*) (xt + j * 8);
+            const float4 xb = *(const float4*) (xt + j * 8 + 4);
+            acc += w0 * xa.x + w1 * xa.y + w2 * xa.z + w3 * xa.w
+                 + w4f * xb.x + w5 * xb.y + w6 * xb.z + w7 * xb.w;
+        }
+        acc = dwsum(acc);
+        if (lane == 0) sg1 = acc;
+    }
+    __syncthreads();
+    slog[(size_t) t * NEXP + tid] = sp[tid];   // keep slog valid for any diagnostic reader
+    if (tid == 0) sgate[t] = sg1;
+
+    // ---- router_top10_fast_multi verbatim over the shared logits (first 8 warps) ----
+    int* out_id = ids + (size_t) t * TOPK;
+    float* out_w = wts + (size_t) t * TOPK;
+    if (tid < 256) {
+        float v0 = sp[tid], v1 = sp[tid + 256];
+        float mx = fmaxf(v0, v1);
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+        if (lane == 0) wr[warp] = mx;
+        __syncthreads();
+        if (warp == 0) {
+            mx = (lane < 8) ? wr[lane] : -1e30f;
+            #pragma unroll
+            for (int o = 4; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+            if (lane == 0) wr[0] = mx;
+        }
+        __syncthreads();
+        mx = wr[0];
+
+        const float e0 = __expf(v0 - mx), e1 = __expf(v1 - mx);
+        float es = dwsum(e0 + e1);
+        if (lane == 0) wr[warp] = es;
+        __syncthreads();
+        if (warp == 0) {
+            es = (lane < 8) ? wr[lane] : 0.f;
+            #pragma unroll
+            for (int o = 4; o > 0; o >>= 1) es += __shfl_xor_sync(0xffffffffu, es, o);
+            if (lane == 0) wr[0] = 1.0f / es;
+        }
+        __syncthreads();
+        const float inv_s = wr[0];
+        sp[tid] = e0 * inv_s;
+        sp[tid + 256] = e1 * inv_s;
+        __syncthreads();
+
+        if (warp == 0) {
+            float wsum10 = 0.f;
+            #pragma unroll
+            for (int kk = 0; kk < TOPK; ++kk) {
+                float bv = -1.f;
+                int bi = NEXP;
+                #pragma unroll
+                for (int base = 0; base < NEXP; base += 32) {
+                    const int idx = base + lane;
+                    const float pv = sp[idx];
+                    if (pv > bv || (pv == bv && idx < bi)) { bv = pv; bi = idx; }
+                }
+                #pragma unroll
+                for (int o = 16; o > 0; o >>= 1) {
+                    const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+                    const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+                    if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+                }
+                if (lane == 0) {
+                    out_id[kk] = bi;
+                    out_w[kk] = bv;
+                    sp[bi] = -2.f; // mask selected
+                    wsum10 += bv;
+                }
+                __syncwarp();
+            }
+            if (lane == 0) {
+                const float sc = fmaxf(wsum10, 6.103515625e-05f);
+                #pragma unroll
+                for (int kk = 0; kk < TOPK; ++kk) out_w[kk] /= sc;
+            }
         }
     }
 }
@@ -1349,7 +1474,7 @@ __global__ void ple_gate_gv_multi(const float* __restrict__ key, const float* __
 __global__ void ple_conv_multi(const float* __restrict__ norm, const float* __restrict__ cw,
                                float* __restrict__ hist, const float* __restrict__ gv,
                                float* __restrict__ R, int hcd, int ng, int kern, int T,
-                               float* __restrict__ hist_snaps = nullptr) {
+                               float* __restrict__ hist_snaps = nullptr, const int* __restrict__ parent = nullptr) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= hcd) return;
     float h[9];
@@ -1358,6 +1483,11 @@ __global__ void ple_conv_multi(const float* __restrict__ norm, const float* __re
     const float w0 = cw[0 + 4 * c], w1 = cw[1 + 4 * c], w2 = cw[2 + 4 * c], w3 = cw[3 + 4 * c];
 
     for (int t = 0; t < T; ++t) {
+        if (parent != nullptr && hist_snaps != nullptr && parent[t] != t - 1) {
+            const float* hs = hist_snaps + (size_t) parent[t] * hcd * 9 + (size_t) 9 * c;  // tree: load parent node
+            #pragma unroll
+            for (int i = 0; i < 9; ++i) h[i] = hs[i];
+        }
         const float cur = norm[(size_t) t * hcd + c];
         const float acc = w0 * h[0] + w1 * h[3] + w2 * h[6] + w3 * cur;
         #pragma unroll

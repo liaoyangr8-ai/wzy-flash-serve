@@ -73,6 +73,11 @@ static cudaEvent_t ev_s1_rcopied = nullptr;
 static Session sess[WZY_MAX_SESS];
 static int nsess = 1;
 static std::mt19937 rng(std::random_device{}());
+static MtpEngine mtp0;          // shared-weight loader (Q8 dense + 512 Q2_0 experts + draft head)
+static bool g_mtp_enabled = false;
+static int  g_spec_depth = 0;   // max drafts per verify window (0 = plain decode)
+static void seed_mtp_min(Session& S, int first_tok);   // fwd decl (defined with the MTP round)
+static int  sample_row(Session& S, int j);   // fwd decl (defined with the MTP round)
 
 // Token embedding table (mmap'd; never freed).
 static const uint16_t* g_bf_emb = nullptr;
@@ -288,9 +293,15 @@ static void session_reset(Session& S) {
         CHECK(cudaMemsetAsync(stg.idx_pooled.p, 0, stg.idx_pooled.n * sizeof(float), stg.stream));
         CHECK(cudaMemsetAsync(stg.dpos, 0, sizeof(int), stg.stream));
         CHECK(cudaStreamSynchronize(stg.stream));
+        // NOTE: the Stage-A handshake ids (d_epoch / seq_base) are deliberately NOT reset here.
+        // They must stay monotonic across slot reuse: if they restarted at 0, the previous window's
+        // ready_seq values would alias the new window's ids, the host would consume a stale mailbox
+        // (wrong T / n_cold) and the GPU would wait on a cpu_done_seq that was never produced.
     }
     S.ple_prev[0] = -1;
     S.ple_prev[1] = -1;
+    S.win_toks.clear(); S.win_w = 1;
+    if (S.mtp.enabled) { S.mtp.reset_kv(); S.mtp_cell0 = -1; S.mtp_next.clear(); }
 }
 
 // One synchronous row: feed `tok` at `pos`, run both stages, service cold experts, sample nothing.
@@ -306,6 +317,7 @@ static void run_one_row(Session& S, int tok, int pos, bool need_logits) {
     S.base_seq[0] = stages[0].cold_seq;
     stages[0].record_forward(S.h_pos, S.h_emb, S.h_ple, 1, !pp2 && need_logits, false,
                              host_pack, &cpu_pool, S.want_top16);
+    S.seq_base[0] = stages[0].seq_base;
     // Stage 1 must not start before stage 0's R row is final: every pp2 path waits on this event.
     CHECK(cudaEventRecord(S.ev[0], S.st[0]));
 
@@ -318,6 +330,7 @@ static void run_one_row(Session& S, int tok, int pos, bool need_logits) {
         S.base_seq[1] = stages[1].cold_seq;
         stages[1].record_forward(S.h_pos, S.h_emb, S.h_ple, 1, true, false,
                                  host_pack, &cpu_pool, S.want_top16);
+        S.seq_base[1] = stages[1].seq_base;
         if (need_logits && !S.fast_greedy && !S.want_top16) {
             CHECK(cudaMemcpyAsync(S.h_logits, stages[1].hlogits.p, (size_t) NVOCAB * sizeof(float),
                                   cudaMemcpyDeviceToHost, S.st[1]));
@@ -343,8 +356,59 @@ static void run_one_row(Session& S, int tok, int pos, bool need_logits) {
     }
 }
 
+// Tail prefill: process the last K prompt tokens as ONE window with run_head=true, so the drafter gets
+// per-cell pre-head residuals (S.R_pre_head) to seed its KV ring. Advances persistent state exactly once
+// over those K tokens. Samples nothing; the caller samples row K-1.
+static void run_tail_prefill(Session& S, const int* ids, int nprompt, int K) {
+    const int base = nprompt - K;
+    *S.h_pos = base;
+    for (int t = 0; t < K; ++t) stage_one_emb(S.h_emb + (size_t) t * NE, ids[base + t]);
+    inject_img_emb(S, S.h_emb, base, K);
+    ple_window(S, ids + base, K, true, S.h_ple);
+
+    session_bind(stages[0], S, 0);
+    S.base_seq[0] = stages[0].cold_seq;
+    stages[0].record_forward(S.h_pos, S.h_emb, S.h_ple, K, !pp2, false, host_pack, &cpu_pool, S.want_top16);
+    S.seq_base[0] = stages[0].seq_base;
+    CHECK(cudaEventRecord(S.ev[0], S.st[0]));
+
+    if (pp2) {
+        session_bind(stages[1], S, 1);
+        CHECK(cudaSetDevice(stages[1].dev));
+        CHECK(cudaStreamWaitEvent(S.st[1], S.ev[0], 0));
+        CHECK(cudaMemcpyPeerAsync(stages[1].R.p, stages[1].dev, S.R[0].p, stages[0].dev,
+                                  (size_t) K * HCD * sizeof(float), S.st[1]));
+        S.base_seq[1] = stages[1].cold_seq;
+        stages[1].record_forward(S.h_pos, S.h_emb, S.h_ple, K, true, false, host_pack, &cpu_pool, S.want_top16);
+        S.seq_base[1] = stages[1].seq_base;
+        if (!S.fast_greedy && !S.want_top16) {
+            CHECK(cudaMemcpyAsync(S.h_logits, stages[1].hlogits.p, (size_t) K * NVOCAB * sizeof(float),
+                                  cudaMemcpyDeviceToHost, S.st[1]));
+        }
+        CHECK(cudaEventRecord(S.ev[1], S.st[1]));
+    } else {
+        if (!S.fast_greedy && !S.want_top16) {
+            CHECK(cudaMemcpyAsync(S.h_logits, S.hlogits[0].p, (size_t) K * NVOCAB * sizeof(float),
+                                  cudaMemcpyDeviceToHost, S.st[0]));
+        }
+        CHECK(cudaEventRecord(S.ev[0], S.st[0]));
+    }
+
+    for (int si = 0; si < nstages; ++si) {
+        session_bind(stages[si], S, si);
+        stages[si].service_cold_layers(host_pack, &cpu_pool, S.base_seq[si], K, false);
+    }
+    CHECK(cudaSetDevice(stages.back().dev));
+    CHECK(cudaEventSynchronize(S.ev[pp2 ? 1 : 0]));
+    for (int si = 0; si < nstages; ++si) {
+        session_bind(stages[si], S, si);
+        stages[si].promote_cold(host_pack, K, true);
+    }
+}
+
 // Short-prompt prefill step: up to MAX_W rows through the ordinary layer path (no snapshots).
 static void run_prefill_step(Session& S, const int* toks, int T, int pos) {
+    wzy_trace("[pfstep] enter pos=%d T=%d base0=%u base1=%u\n", pos, T, S.base_seq[0], S.base_seq[1]);
     *S.h_pos = pos;
     for (int t = 0; t < T; ++t) stage_one_emb(S.h_emb + (size_t) t * NE, toks[t]);
     inject_img_emb(S, S.h_emb, pos, T);
@@ -353,6 +417,7 @@ static void run_prefill_step(Session& S, const int* toks, int T, int pos) {
     session_bind(stages[0], S, 0);
     S.base_seq[0] = stages[0].cold_seq;
     stages[0].record_forward(S.h_pos, S.h_emb, S.h_ple, T, false, false, host_pack, &cpu_pool, S.want_top16);
+    S.seq_base[0] = stages[0].seq_base;
     CHECK(cudaEventRecord(S.ev[0], S.st[0]));
 
     if (pp2) {
@@ -364,6 +429,7 @@ static void run_prefill_step(Session& S, const int* toks, int T, int pos) {
         S.base_seq[1] = stages[1].cold_seq;
         stages[1].record_forward(S.h_pos, S.h_emb, S.h_ple, T, false, false,
                                  host_pack, &cpu_pool, S.want_top16);
+        S.seq_base[1] = stages[1].seq_base;
         CHECK(cudaEventRecord(S.ev[1], S.st[1]));
     }
 
@@ -377,6 +443,9 @@ static void run_prefill_step(Session& S, const int* toks, int T, int pos) {
         session_bind(stages[si], S, si);
         stages[si].promote_cold(host_pack, T, true);
     }
+    wzy_trace("[pfstep] done pos=%d lookups=%lld hits=%lld\n", pos,
+              (long long) stages[0].total_lookups + (long long) stages[1].total_lookups,
+              (long long) stages[0].total_vram_hits + (long long) stages[1].total_vram_hits);
 }
 
 // Prefill [p_begin, p_end) with the Tensor-Core chunked path, dual-GPU pipeline overlapped.
@@ -384,13 +453,16 @@ static void run_prefill_range(Session& S, const int* all_ids, int nprompt, int p
     (void) nprompt;
     const int total_pf = p_end - p_begin;
     if (total_pf <= 0) return;
+    wzy_trace("[pf] sess=%d range %d..%d total=%d\n", S.id, p_begin, p_end, total_pf);
 
     if (total_pf <= 192) {
         for (int p = p_begin; p < p_end;) {
             const int step_w = std::min((int) MAX_W, p_end - p);
+            wzy_trace("[pf] step p=%d w=%d\n", p, step_w);
             run_prefill_step(S, all_ids + p, step_w, p);
             p += step_w;
         }
+        wzy_trace("[pf] short-path done\n");
         return;
     }
 
@@ -545,8 +617,10 @@ static void prefill_session(Session& S, const PendingReq& r) {
 
     load_img_emb(S, r.emb_file, r.emb_starts, r.emb_counts);
 
-    run_prefill_range(S, r.ids.data(), nprompt, reused, nprompt - 1);
-    if (nprompt - 1 - reused > 192) {
+    // MTP: reserve the last K prompt tokens for a tail window that yields drafter seed residuals.
+    const int tailK = g_mtp_enabled ? std::min((int) MAX_W, std::max(1, nprompt - reused)) : 1;
+    run_prefill_range(S, r.ids.data(), nprompt, reused, nprompt - tailK);
+    if (nprompt - tailK - reused > 192) {
         for (int si = 0; si < nstages; ++si) pf_ctx[si].restore_borrowed(stages[si], host_pack);
         for (int si = 0; si < nstages; ++si) {
             CHECK(cudaSetDevice(stages[si].dev));
@@ -554,8 +628,9 @@ static void prefill_session(Session& S, const PendingReq& r) {
         }
     }
 
-    // Feed the last prompt token and sample the first generated token.
-    run_one_row(S, r.ids[nprompt - 1], nprompt - 1, true);
+    // Feed the last prompt token(s) and sample the first generated token.
+    if (tailK > 1) run_tail_prefill(S, r.ids.data(), nprompt, tailK);
+    else run_one_row(S, r.ids[nprompt - 1], nprompt - 1, true);
 
     const double pf_ms = std::chrono::duration<double, std::milli>(
                              std::chrono::steady_clock::now() - t0).count();
@@ -569,7 +644,19 @@ static void prefill_session(Session& S, const PendingReq& r) {
     S.img_start.clear();
     S.img_count.clear();
 
-    int tok = sample_next(S);
+    int tok = (tailK > 1) ? sample_row(S, tailK - 1) : sample_next(S);
+    if (g_mtp_enabled && !is_stop_tok(S, tok)) {
+        const int base = nprompt - tailK;
+        CHECK(cudaSetDevice(stages.back().dev));
+        S.mtp.reset_kv();
+        int floor = std::max(0, base);
+        CHECK(cudaMemcpyAsync(S.mtp.d_kv_floor, &floor, 4, cudaMemcpyHostToDevice, S.mtp.stream));
+        S.mtp_cell0 = base;
+        S.mtp_next.clear();
+        for (int j = 1; j < tailK; ++j) S.mtp_next.push_back(r.ids[base + j]);
+        S.mtp_next.push_back(tok);
+        CHECK(cudaStreamSynchronize(S.mtp.stream));
+    }
     if (is_stop_tok(S, tok)) {
         emit_done(S, "stop", pf_ms);
         S.active = false;
@@ -588,8 +675,289 @@ static void prefill_session(Session& S, const PendingReq& r) {
     }
 }
 
+// ---------------------------------------------------------------- MTP helpers (batch)
+// Sample the token at verify-window row `j` (greedy / top16 / full logits), mirroring sample_next.
+static int sample_row(Session& S, int j) {
+    int tok = 0;
+    if (S.fast_greedy) {
+        tok = S.h_greedy[j];
+    } else if (S.want_top16) {
+        verify_or_resample_top16(S.h_top16v + (size_t) j * 16, S.h_top16i + (size_t) j * 16,
+                                 S.cfg, S.tokens, (size_t) S.prompt_len, -1, tok, rng);
+    } else {
+        verify_or_resample(S.h_logits + (size_t) j * NVOCAB, NVOCAB, S.cfg, S.tokens, -1, tok, rng);
+    }
+    return tok;
+}
+
+// Propose up to `max_drafts` tokens for session S. Catch-up feeds the confirmed cells whose pre-head
+// residuals sit in S.R_pre_head[last] from the PREVIOUS round, then the captured step graph chains.
+static void mtp_propose_session(Session& S, int max_drafts, std::vector<int>& drafts_out) {
+    drafts_out.clear();
+    if (!S.mtp.enabled || max_drafts <= 0 || S.mtp_next.empty()) return;
+    const int last = nstages - 1;
+    StageGpu& stg = stages[last];
+    session_bind(stg, S, last);
+    CHECK(cudaSetDevice(stg.dev));
+    const int cell0 = S.mtp_cell0;
+    const int n_cells = (int) S.mtp_next.size();
+    if (n_cells <= 0) return;
+
+    if (n_cells > 1) {   // append KV for cells cell0 .. cell0+n_cells-2
+        const int kcells = n_cells - 1;
+        *S.mtp.h_pos = cell0;
+        float* emb_kv = S.mtp.h_emb_stage + NE;
+        for (int j = 0; j < kcells; ++j) stage_one_emb(emb_kv + (size_t) j * NE, S.mtp_next[j]);
+        CHECK(cudaMemcpyAsync(S.mtp.d_pos, S.mtp.h_pos, 4, cudaMemcpyHostToDevice, S.mtp.stream));
+        CHECK(cudaMemcpyAsync(S.mtp.emb.p, emb_kv, (size_t) kcells * NE * 4, cudaMemcpyHostToDevice, S.mtp.stream));
+        CHECK(cudaMemcpyAsync(S.mtp.Rin.p, S.R_pre_head[last].p, (size_t) kcells * HCD * 4,
+                              cudaMemcpyDeviceToDevice, S.mtp.stream));
+        S.mtp.run_front_kv(stg.cos_tab, stg.sin_tab, kcells);
+    }
+
+    const int last_cell = cell0 + n_cells - 1;
+    *S.mtp.h_pos = last_cell;
+    stage_one_emb(S.mtp.h_emb_stage, S.mtp_next[n_cells - 1]);
+    CHECK(cudaMemcpyAsync(S.mtp.Rin.p, S.R_pre_head[last].p + (size_t) (n_cells - 1) * HCD,
+                          (size_t) HCD * 4, cudaMemcpyDeviceToDevice, S.mtp.stream));
+    CHECK(cudaGraphLaunch(S.mtp.step1_exec, S.mtp.stream));
+    CHECK(cudaStreamSynchronize(S.mtp.stream));
+    int d_tok = *S.mtp.h_out_tok;
+    float d_prob = *S.mtp.h_out_prob;
+
+    static const float spec_min_p = std::getenv("WZY_SPEC_MIN_P") ? (float) std::atof(std::getenv("WZY_SPEC_MIN_P")) : 0.30f;
+    static const float spec_gate = std::getenv("WZY_SPEC_GATE") ? (float) std::atof(std::getenv("WZY_SPEC_GATE")) : 1.0f;
+    if (d_prob < spec_min_p) return;
+    if (d_tok == S.mtp_next[n_cells - 1] && d_prob < 0.85f) return;
+    if (is_stop_tok(S, d_tok)) return;
+    drafts_out.push_back(d_tok);
+    float cum = d_prob;
+    const int cap = std::min(g_spec_depth, max_drafts);
+    for (int j = 1; j < cap; ++j) {
+        const float explore_p = ((j == 1) ? std::min(0.34f, spec_min_p) : (j == 2) ? std::min(0.46f, spec_min_p)
+                               : (j == 3) ? 0.65f : 0.78f) * spec_gate;
+        const float min_cum = ((j <= 1) ? 0.0f : (j == 2) ? 0.24f : (j == 3) ? 0.36f : 0.48f) * spec_gate;
+        if (d_prob < explore_p || cum < min_cum) break;
+        if (last_cell + j >= ctx_max - 4) break;
+        const int prev_d = d_tok;
+        *S.mtp.h_pos = last_cell + j;
+        stage_one_emb(S.mtp.h_emb_stage, d_tok);
+        CHECK(cudaGraphLaunch(S.mtp.step1_exec, S.mtp.stream));
+        CHECK(cudaStreamSynchronize(S.mtp.stream));
+        d_tok = *S.mtp.h_out_tok;
+        d_prob = *S.mtp.h_out_prob;
+        if (is_stop_tok(S, d_tok) || d_tok == prev_d) break;
+        if (drafts_out.size() >= 2 && d_tok == drafts_out[drafts_out.size() - 2]) break;
+        const float keep_p = ((j == 1) ? std::min(0.36f, spec_min_p) : (j == 2) ? std::min(0.48f, spec_min_p)
+                           : (j == 3) ? 0.62f : 0.74f) * spec_gate;
+        if (d_prob < keep_p) break;
+        drafts_out.push_back(d_tok);
+        cum *= d_prob;
+    }
+}
+
+// Seed the drafter after prefill: the first confirmed cell is the last prompt token, whose next token is
+// the freshly sampled first generated token. We start with only that cell visible (floor = pos-1); the
+// drafter appends it during the first propose and attends over the single cell.
+static void seed_mtp_min(Session& S, int first_tok) {
+    if (!S.mtp.enabled) return;
+    const int last = nstages - 1;
+    CHECK(cudaSetDevice(stages[last].dev));
+    S.mtp.reset_kv();
+    int floor = std::max(0, S.pos - 1);
+    CHECK(cudaMemcpyAsync(S.mtp.d_kv_floor, &floor, 4, cudaMemcpyHostToDevice, S.mtp.stream));
+    S.mtp_cell0 = S.pos - 1;
+    S.mtp_next.clear();
+    S.mtp_next.push_back(first_tok);
+    CHECK(cudaStreamSynchronize(S.mtp.stream));
+}
+
+// ---------------------------------------------------------------- one concurrent decode round (MTP)
+static void run_round_mtp(std::vector<int>& act) {
+    const auto t_r0 = std::chrono::steady_clock::now();
+    auto ms_since = [&](const std::chrono::steady_clock::time_point& t) {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+    };
+    const int nact = (int) act.size();
+
+    // Phase A: propose drafts. Reads the PREVIOUS round's R_pre_head on the last stage, so it must run
+    // before any new forward is enqueued.
+    std::vector<int> drafts;
+    for (int i : act) {
+        Session& S = sess[i];
+        S.ple_pre[0] = S.ple_prev[0]; S.ple_pre[1] = S.ple_prev[1];
+        const int rem = std::max(0, S.max_new - S.generated);
+        const int max_drafts = std::min(g_spec_depth, std::max(0, rem - 1));
+        mtp_propose_session(S, max_drafts, drafts);
+        S.drafts_offered += (long long) drafts.size();
+        S.win_toks.clear();
+        S.win_toks.push_back(S.cur_tok);
+        for (int d : drafts) S.win_toks.push_back(d);
+        S.win_w = (int) S.win_toks.size();
+    }
+    const auto t_s0 = std::chrono::steady_clock::now();
+
+    // Phase B: enqueue stage 0 (T = window width, snapshots on when W > 1)
+    for (int i : act) {
+        Session& S = sess[i];
+        session_bind(stages[0], S, 0);
+        *S.h_pos = S.pos;
+        for (int t = 0; t < S.win_w; ++t) stage_one_emb(S.h_emb + (size_t) t * NE, S.win_toks[t]);
+        ple_window(S, S.win_toks.data(), S.win_w, false, S.h_ple);
+        S.base_seq[0] = stages[0].cold_seq;
+        stages[0].record_forward(S.h_pos, S.h_emb, S.h_ple, S.win_w, !pp2, S.win_w > 1,
+                                 host_pack, &cpu_pool, S.want_top16);
+        S.seq_base[0] = stages[0].seq_base;
+        CHECK(cudaEventRecord(S.ev[0], S.st[0]));
+    }
+
+    const auto t_s1 = std::chrono::steady_clock::now();
+    // Phase C: enqueue stage 1 behind each session's stage-0 event.
+    if (pp2) {
+        for (int i : act) {
+            Session& S = sess[i];
+            session_bind(stages[1], S, 1);
+            CHECK(cudaSetDevice(stages[1].dev));
+            CHECK(cudaStreamWaitEvent(S.st[1], S.ev[0], 0));
+            CHECK(cudaMemcpyPeerAsync(stages[1].R.p, stages[1].dev, S.R[0].p, stages[0].dev,
+                                      (size_t) S.win_w * HCD * sizeof(float), S.st[1]));
+            S.base_seq[1] = stages[1].cold_seq;
+            stages[1].record_forward(S.h_pos, S.h_emb, S.h_ple, S.win_w, true, S.win_w > 1,
+                                     host_pack, &cpu_pool, S.want_top16);
+            S.seq_base[1] = stages[1].seq_base;
+            if (!S.fast_greedy && !S.want_top16) {
+                CHECK(cudaMemcpyAsync(S.h_logits, stages[1].hlogits.p, (size_t) S.win_w * NVOCAB * sizeof(float),
+                                      cudaMemcpyDeviceToHost, S.st[1]));
+            }
+            CHECK(cudaEventRecord(S.ev[1], S.st[1]));
+        }
+    } else {
+        for (int i : act) {
+            Session& S = sess[i];
+            if (!S.fast_greedy && !S.want_top16) {
+                CHECK(cudaMemcpyAsync(S.h_logits, S.hlogits[0].p, (size_t) S.win_w * NVOCAB * sizeof(float),
+                                      cudaMemcpyDeviceToHost, S.st[0]));
+            }
+            CHECK(cudaEventRecord(S.ev[0], S.st[0]));
+        }
+    }
+
+    // Phase D: layer-major cold-expert service (per-session T is read from the mailbox).
+    for (int si = 0; si < nstages; ++si) {
+        StageGpu& stg = stages[si];
+        ColdLayerReq* reqs[WZY_MAX_SESS];
+        float* outs[WZY_MAX_SESS];
+        uint32_t bases[WZY_MAX_SESS];
+        int layers[WZY_MAX_SESS];
+        for (int k = stg.l_begin; k < stg.l_end; ++k) {
+            int m = 0;
+            for (int j = 0; j < nact; ++j) {
+                Session& S = sess[act[j]];
+                reqs[m] = S.d_cold_req + k;
+                outs[m] = S.h_cold_out[si][k];
+                bases[m] = S.base_seq[si];
+                layers[m] = k;
+                ++m;
+            }
+            if (m > 0) stg.service_cold_layer_batched(layers, host_pack, &cpu_pool, m, reqs, outs, bases);
+        }
+    }
+
+    const auto t_sv = std::chrono::steady_clock::now();
+    // Phase E: wait, verify row-by-row, accept the matching prefix, commit state, advance positions.
+    for (int i : act) {
+        Session& S = sess[i];
+        CHECK(cudaSetDevice(stages.back().dev));
+        CHECK(cudaEventSynchronize(S.ev[pp2 ? 1 : 0]));
+
+        const int base_pos = S.pos;
+        const int W = S.win_w;
+        S.tokens.push_back(S.cur_tok);
+        int acc_rows = 1;
+        int bonus = 0;
+        bool done = false;
+        for (int j = 0; j < W; ++j) {
+            const int sampled = sample_row(S, j);
+            if (j + 1 < W && sampled == S.win_toks[j + 1]) {
+                const int tk = S.win_toks[j + 1];
+                S.tokens.push_back(tk);
+                ++acc_rows;
+                emit_tok(S, tk);
+                if (is_stop_tok(S, tk)) { bonus = tk; done = true; break; }
+                if (S.generated >= S.max_new) { bonus = tk; done = true; break; }
+            } else {
+                bonus = sampled;
+                break;
+            }
+        }
+        if (!done) {
+            if (is_stop_tok(S, bonus)) {
+                done = true;
+            } else {
+                emit_tok(S, bonus);
+                if (S.generated >= S.max_new) done = true;
+            }
+        }
+
+        if (W > 1) {
+            for (int si = 0; si < nstages; ++si) {
+                session_bind(stages[si], S, si);
+                stages[si].commit_window_state(acc_rows - 1, base_pos + acc_rows - 1);
+            }
+        }
+        // PLE history advances by the accepted prefix only.
+        if (acc_rows >= 2) { S.ple_prev[0] = S.win_toks[acc_rows - 2]; S.ple_prev[1] = S.win_toks[acc_rows - 1]; }
+        else { S.ple_prev[0] = S.ple_pre[1]; S.ple_prev[1] = S.win_toks[0]; }
+
+        S.drafts_accepted += (long long) (acc_rows - 1);
+        S.mtp_cell0 = base_pos;
+        S.mtp_next.clear();
+        for (int j = 1; j < acc_rows; ++j) S.mtp_next.push_back(S.win_toks[j]);
+        S.mtp_next.push_back(bonus);
+        S.pos += acc_rows;
+        S.cur_tok = bonus;
+
+        if (done) {
+            emit_done(S, is_stop_tok(S, bonus) ? "stop" : "length", 0.0);
+            S.active = false;
+            S.finished = true;
+            S.last_used = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now().time_since_epoch()).count();
+        } else if (S.pos >= ctx_max - 8) {
+            emit_done(S, "length", 0.0);
+            S.active = false;
+            S.finished = true;
+            S.last_used = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now().time_since_epoch()).count();
+        }
+    }
+
+    const auto t_wait = std::chrono::steady_clock::now();
+    for (int si = 0; si < nstages; ++si) {
+        session_bind(stages[si], sess[act[0]], si);
+        stages[si].promote_cold(host_pack, 1, true);
+        CHECK(cudaSetDevice(stages[si].dev));
+        CHECK(cudaDeviceSynchronize());
+    }
+    wzy_trace("[round-mtp] done act=%zu | enq0=%.1f enq1=%.1f serve=%.1f (pool=%.1f calls=%d) wait=%.1f total=%.1f ms\n",
+              act.size(), ms_since(t_r0), ms_since(t_s0), ms_since(t_s1),
+              stages[0].g_svc_pool_ms + stages[1].g_svc_pool_ms,
+              stages[0].g_svc_pool_ms + stages[1].g_svc_pool_ms,
+              stages[0].g_svc_calls + stages[1].g_svc_calls,
+              ms_since(t_wait), ms_since(t_r0));
+    stages[0].g_dbg_miss = stages[1].g_dbg_miss = 0;
+    stages[0].g_dbg_grp = stages[1].g_dbg_grp = 0;
+}
+
 // ---------------------------------------------------------------- one concurrent decode round
 static void run_round(std::vector<int>& act) {
+    const auto t_r0 = std::chrono::steady_clock::now();
+    auto ms_since = [&](const std::chrono::steady_clock::time_point& t) {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+    };
+    wzy_trace("[round] enter act=%zu seq0=[%u,%u,%u,%u] seq1=[%u,%u,%u,%u]\n", act.size(),
+              sess[0].seq_base[0], sess[1].seq_base[0], sess[2].seq_base[0], sess[3].seq_base[0],
+              sess[0].seq_base[1], sess[1].seq_base[1], sess[2].seq_base[1], sess[3].seq_base[1]);
     // 1. Enqueue stage 0 for every session on its own stream.
     for (int i : act) {
         Session& S = sess[i];
@@ -600,9 +968,11 @@ static void run_round(std::vector<int>& act) {
         S.base_seq[0] = stages[0].cold_seq;
         stages[0].record_forward(S.h_pos, S.h_emb, S.h_ple, 1, !pp2, false,
                                  host_pack, &cpu_pool, S.want_top16);
+        S.seq_base[0] = stages[0].seq_base;
         CHECK(cudaEventRecord(S.ev[0], S.st[0]));
     }
 
+    const auto t_s0 = std::chrono::steady_clock::now();
     // 2. Enqueue stage 1 behind each session's stage-0 event.
     if (pp2) {
         for (int i : act) {
@@ -615,6 +985,7 @@ static void run_round(std::vector<int>& act) {
             S.base_seq[1] = stages[1].cold_seq;
             stages[1].record_forward(S.h_pos, S.h_emb, S.h_ple, 1, true, false,
                                      host_pack, &cpu_pool, S.want_top16);
+            S.seq_base[1] = stages[1].seq_base;
             if (!S.fast_greedy && !S.want_top16) {
                 CHECK(cudaMemcpyAsync(S.h_logits, stages[1].hlogits.p, (size_t) NVOCAB * sizeof(float),
                                       cudaMemcpyDeviceToHost, S.st[1]));
@@ -632,17 +1003,50 @@ static void run_round(std::vector<int>& act) {
         }
     }
 
+    const auto t_s1 = std::chrono::steady_clock::now();
     // 3. Feed the shared AVX2 pool. Serving sessions in order is deliberate: the pool is the
     //    bottleneck, so total CPU work is the same either way; what matters is that GPU work for all
     //    sessions was already enqueued, so a slow session does not stall the others' kernels.
+    // LAYER-MAJOR servicing: every session's layer L is served before anyone's layer L+1.
+    // Session-major (the old order) drains session 0 end-to-end while sessions 1..3 sit blocked on
+    // their layer-0 handshake, so the GPU never sees more than one stream of real work: 4 "concurrent"
+    // sessions then cost ~4x a single stream instead of overlapping. Layer-major keeps all four
+    // streams advancing together, which is what makes the concurrency real.
+    // LAYER-MAJOR, ONE POOL JOB PER LAYER: all sessions' layer L mailboxes are merged into a single
+    // AVX2 job, so one barrier serves every session and all misses run in parallel. Serving sessions
+    // one at a time (the previous shape) serialised the pool and left 15 of 17 workers idle.
+    // SESSION-STAGGERED pipeline: session j is served j layers behind session 0. All four streams
+    // still advance together (that is what makes the concurrency real), but they no longer sit on the
+    // SAME layer: while session 0 blocks on its layer-L cold experts, sessions 1..3 still have already
+    // served layers to run on the GPU, so pool work and GPU work overlap instead of alternating.
+    static const int stagger = std::getenv("WZY_STAGGER") ? std::max(0, std::atoi(std::getenv("WZY_STAGGER"))) : 1;
+    const int nact = (int) act.size();
     for (int si = 0; si < nstages; ++si) {
-        for (int i : act) {
-            Session& S = sess[i];
-            session_bind(stages[si], S, si);
-            stages[si].service_cold_layers(host_pack, &cpu_pool, S.base_seq[si], 1, false);
+        StageGpu& stg = stages[si];
+        ColdLayerReq* reqs[WZY_MAX_SESS];
+        float* outs[WZY_MAX_SESS];
+        uint32_t bases[WZY_MAX_SESS];
+        int layers[WZY_MAX_SESS];
+        for (int k = stg.l_begin; k < stg.l_end + (nact - 1) * stagger; ++k) {
+            int m = 0;
+            for (int j = 0; j < nact; ++j) {
+                const int l = k - j * stagger;
+                if (l < stg.l_begin || l >= stg.l_end) continue;
+                Session& S = sess[act[j]];
+                reqs[m] = S.d_cold_req + l;
+                outs[m] = S.h_cold_out[si][l];
+                bases[m] = S.base_seq[si];
+                layers[m] = l;
+                ++m;
+            }
+            if (m > 0) stg.service_cold_layer_batched(layers, host_pack, &cpu_pool, m, reqs, outs, bases);
         }
     }
 
+    const auto t_sv = std::chrono::steady_clock::now();
+    wzy_trace("[round] enqueued+served act=%zu lookups=%lld hits=%lld\n", act.size(),
+              (long long) stages[0].total_lookups + (long long) stages[1].total_lookups,
+              (long long) stages[0].total_vram_hits + (long long) stages[1].total_vram_hits);
     // 4. Wait, sample, emit.
     for (int i : act) {
         Session& S = sess[i];
@@ -678,6 +1082,7 @@ static void run_round(std::vector<int>& act) {
         }
     }
 
+    const auto t_wait = std::chrono::steady_clock::now();
     // 5. Promote once, after every session's kernels are done: a promotion rewrites a VRAM expert
     //    slot, which must never happen while another session is reading it.
     for (int si = 0; si < nstages; ++si) {
@@ -689,6 +1094,17 @@ static void run_round(std::vector<int>& act) {
         CHECK(cudaSetDevice(stages[si].dev));
         CHECK(cudaDeviceSynchronize());
     }
+    wzy_trace("[round] miss=%lld grp=%lld\n", stages[0].g_dbg_miss + stages[1].g_dbg_miss,
+              stages[0].g_dbg_grp + stages[1].g_dbg_grp);
+    stages[0].g_dbg_miss = stages[1].g_dbg_miss = 0;
+    stages[0].g_dbg_grp = stages[1].g_dbg_grp = 0;
+    wzy_trace("[round] done act=%zu | enq0=%.1f enq1=%.1f serve=%.1f (spin=%.1f pool=%.1f calls=%d) wait=%.1f promote=%.1f total=%.1f ms\n",
+              act.size(), ms_since(t_r0), ms_since(t_s0), ms_since(t_s1),
+              stages[0].g_svc_spin_ms + stages[1].g_svc_spin_ms,
+              stages[0].g_svc_pool_ms + stages[1].g_svc_pool_ms,
+              stages[0].g_svc_calls + stages[1].g_svc_calls,
+              ms_since(t_wait), ms_since(t_r0));
+    for (auto& stg : stages) { stg.g_svc_spin_ms = 0.0; stg.g_svc_pool_ms = 0.0; stg.g_svc_calls = 0; }
 }
 
 // ---------------------------------------------------------------- admission
@@ -729,6 +1145,11 @@ int main() {
     nstages = pp2 ? 2 : 1;
     const int split_layer = pp2 ? (std::getenv("WZY_SPLIT") ? std::atoi(std::getenv("WZY_SPLIT")) : 25) : 48;
 
+    // This engine is launch-bound (measured: ~90 ms of host enqueue per 4-session round, ~3000 kernel
+    // launches). Graph replay here is per session, which makes it always correct, so it is on by default;
+    // WZY_GRAPH_STAGE0=0 turns it off for A/B.
+    if (std::getenv("WZY_GRAPH_STAGE0") == nullptr) setenv("WZY_GRAPH_STAGE0", "1", 1);
+    if (std::getenv("WZY_GRAPH_MAXW") == nullptr) setenv("WZY_GRAPH_MAXW", "4", 1);
     ctx_max = std::getenv("WZY_CTX") ? std::atoi(std::getenv("WZY_CTX")) : KV_VRAM_RING;
     if (ctx_max > KV_VRAM_RING) {
         std::fprintf(stderr,
@@ -797,8 +1218,13 @@ int main() {
         } else {
             free1 = free0;
         }
-        const size_t per0 = session_vram_bytes(stages[0], ctx_max);
-        const size_t per1 = session_vram_bytes(stages[nstages - 1], ctx_max);
+        const int snap_env = std::getenv("WZY_SPEC_DEPTH") ? std::atoi(std::getenv("WZY_SPEC_DEPTH")) : 0;
+        g_spec_depth = std::max(0, std::min(MAX_W - 1, snap_env));
+        g_mtp_enabled = (g_spec_depth > 0) && (std::getenv("WZY_MTP") == nullptr || std::atoi(std::getenv("WZY_MTP")) != 0);
+        if (!g_mtp_enabled) g_spec_depth = 0;
+        const int snap_rows = (g_spec_depth > 0) ? (g_spec_depth + 1) : 0;   // W = 1 + drafts; kernel writes snapshot[0..W-1]
+        const size_t per0 = session_vram_bytes(stages[0], ctx_max, snap_rows);
+        const size_t per1 = session_vram_bytes(stages[nstages - 1], ctx_max, snap_rows);
         const size_t min_expert_mib = std::getenv("WZY_MIN_EXPERT_MIB")
                                           ? (size_t) std::atol(std::getenv("WZY_MIN_EXPERT_MIB")) : 8192;
         const size_t min_expert = min_expert_mib << 20;
@@ -818,6 +1244,7 @@ int main() {
         std::fprintf(stderr, "[wzy-batch] %d session(s), ~%.0f MiB/stage each; experts take the rest\n",
                      nsess, (double) per0 / 1048576.0);
         for (int i = 0; i < nsess; ++i) {
+            sess[i].snap_rows = snap_rows;
             for (int si = 0; si < nstages; ++si) session_alloc(stages[si], sess[i], si, ctx_max);
             sess[i].last_used = 0;
             size_t f0 = 0, t0 = 0, f1 = 0, t1 = 0;
@@ -830,10 +1257,37 @@ int main() {
             std::fprintf(stderr, "[wzy-batch] session slot %d allocated (free %.0f / %.0f MiB)\n",
                          i, f0 / 1048576.0, nstages > 1 ? f1 / 1048576.0 : f0 / 1048576.0);
         }
-        setenv("WZY_LEAVE_MIB", "0", 1);   // experts take what remains after the sessions
+        if (std::getenv("WZY_LEAVE_MIB") == nullptr) setenv("WZY_LEAVE_MIB", "0", 1);   // experts take what remains after the sessions
+    }
+
+    // MTP drafter: load the SHARED weights once on the last stage's GPU, then give each session its own
+    // KV ring + scratch + captured step graph. Done BEFORE the expert cache is sized so this VRAM is
+    // reserved instead of stolen from the resident expert slots.
+    if (g_mtp_enabled) {
+        std::string mtp_dir = std::string(KD) + "/mtp";
+        std::string dv_path = mtp_dir + "/draft_vocab_han.bin";
+        { std::ifstream dvf(dv_path); if (!dvf.good()) dv_path = mtp_dir + "/draft_vocab.bin"; }
+        if (!mtp0.init(stages.back().dev, g, mtp_dir, dv_path, stages.back().stream)) {
+            std::fprintf(stderr, "[wzy-batch] MTP init failed; disabling MTP\n");
+            g_mtp_enabled = false; g_spec_depth = 0;
+            for (int i = 0; i < nsess; ++i) sess[i].snap_rows = 0;
+        } else {
+            const int last = nstages - 1;
+            for (int i = 0; i < nsess; ++i) {
+                Session& S = sess[i];
+                S.mtp.share_weights_from(mtp0);
+                S.mtp.alloc_state(S.st[last], MAX_W + 1);
+                CHECK(cudaSetDevice(stages[last].dev));
+                S.mtp.capture_step1(stages[last].cos_tab, stages[last].sin_tab);
+                S.mtp_cell0 = -1;
+            }
+            std::fprintf(stderr, "[wzy-batch] MTP on: depth=%d (W<=%d), %d session drafters on GPU%d\n",
+                         g_spec_depth, g_spec_depth + 1, nsess, stages.back().dev);
+        }
     }
 
     for (int si = 0; si < nstages; ++si) alloc_stage_expert_vram(stages[si]);
+    wzy_trace("[boot] expert VRAM slots allocated\n");
 
     // Expert pack: mmap, pre-fault, pin as mapped host memory (read-only source of cold experts).
     const std::string exp_path = std::string(KD) + "/pack/experts.bin";
@@ -845,29 +1299,48 @@ int main() {
     struct stat est{};
     fstat(efd, &est);
     const size_t exp_sz = (size_t) est.st_size;
-    uint8_t* hp = (uint8_t*) mmap(nullptr, exp_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE, efd, 0);
+    // Expert pack staging. MEASURED on this box (2x2080Ti, 94 GiB DDR4): streaming one 2.76 MB expert
+    // blob out of the *file* mapping runs at 1.2 GB/s single-threaded -- 4 KB pages, TLB thrash -- while
+    // the identical bytes in a MADV_HUGEPAGE anonymous buffer run at 13 GB/s (8 threads: 21 GB/s either
+    // way). The CPU pool touches only 1-2 blobs per layer, so that single-thread latency IS the decode
+    // bottleneck (measured 0.9 ms/layer before, 0.2 ms after). We therefore copy the pack into THP-backed
+    // anonymous memory once at boot and pin that. WZY_PACK_MMAP=1 restores the old file mapping for A/B.
+    uint8_t* hp = nullptr;
+    if (std::getenv("WZY_PACK_MMAP") != nullptr) {
+        hp = (uint8_t*) mmap(nullptr, exp_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE, efd, 0);
+    } else {
+        hp = (uint8_t*) mmap(nullptr, exp_sz, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (hp != MAP_FAILED) {
+            madvise(hp, exp_sz, MADV_HUGEPAGE);
+            std::fprintf(stderr, "[wzy-batch] Staging %.2f GiB expert pack into huge-page memory across 16 threads...\n",
+                         exp_sz / 1073741824.0);
+            const int nth = 16;
+            std::vector<std::thread> workers;
+            const size_t stride = ((exp_sz / nth) + 4095) & ~(size_t) 4095;
+            for (int tid = 0; tid < nth; ++tid) {
+                workers.emplace_back([&, tid]() {
+                    const size_t b0 = (size_t) tid * stride;
+                    const size_t b1 = std::min(exp_sz, b0 + stride);
+                    size_t off = b0;
+                    while (off < b1) {
+                        const size_t n = std::min((size_t) (32u << 20), b1 - off);
+                        const ssize_t r = pread(efd, hp + off, n, (off_t) off);
+                        if (r <= 0) break;
+                        off += (size_t) r;
+                    }
+                });
+            }
+            for (auto& th : workers) th.join();
+            posix_fadvise(efd, 0, 0, POSIX_FADV_DONTNEED);   // drop the page cache copy we just consumed
+        }
+    }
     ::close(efd);
     if (hp == MAP_FAILED) {
-        std::fprintf(stderr, "mmap experts.bin failed\n");
+        std::fprintf(stderr, "expert pack staging failed\n");
         return 2;
     }
     host_pack = hp;
-
-    if (std::getenv("WZY_NOPIN") == nullptr) {
-        std::fprintf(stderr, "[wzy-batch] Pre-faulting & pinning %.2f GiB expert pack across 16 threads...\n",
-                     exp_sz / 1073741824.0);
-        const int nth = 16;
-        std::vector<std::thread> workers;
-        for (int tid = 0; tid < nth; ++tid) {
-            workers.emplace_back([&, tid]() {
-                const size_t pages = exp_sz / 4096;
-                volatile uint8_t sink = 0;
-                for (size_t pg = tid; pg < pages; pg += nth) sink ^= hp[pg * 4096];
-                (void) sink;
-            });
-        }
-        for (auto& th : workers) th.join();
-    }
     {
         const size_t CHUNK = (size_t) 256 * PER;
         if (cudaHostRegister(hp, exp_sz, cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess) {
@@ -879,6 +1352,7 @@ int main() {
             }
         }
     }
+    wzy_trace("[boot] host pack pre-faulted & pinned\n");
     for (int si = 0; si < nstages; ++si) {
         CHECK(cudaSetDevice(stages[si].dev));
         void* dp = nullptr;
@@ -946,6 +1420,7 @@ int main() {
         }
     }
 
+    wzy_trace("[boot] expert VRAM prefilled\n");
     pf_ctx.resize(nstages);
     for (int si = 0; si < nstages; ++si) pf_ctx[si].init(stages[si]);
 
@@ -992,6 +1467,8 @@ int main() {
 
     std::signal(SIGUSR1, on_sigusr1_cancel);
 
+    for (int si = 0; si < nstages; ++si) stages[si].alloc_cold_big();
+    wzy_trace("[boot] weights loaded, cpu_pool init done, warmup begin\n");
     // Warm-up: one dummy row through both stages primes the expert cache and the CUDA context.
     {
         Session& S = sess[0];
@@ -1002,6 +1479,7 @@ int main() {
         ple_window(S, &d, 1, false, S.h_ple);
         S.base_seq[0] = stages[0].cold_seq;
         stages[0].record_forward(S.h_pos, S.h_emb, S.h_ple, 1, false, false, host_pack, &cpu_pool);
+        sess[0].seq_base[0] = stages[0].seq_base;
         CHECK(cudaEventRecord(S.ev[0], S.st[0]));
         if (pp2) {
             session_bind(stages[1], S, 1);
@@ -1011,6 +1489,7 @@ int main() {
                                       (size_t) HCD * sizeof(float), S.st[1]));
             S.base_seq[1] = stages[1].cold_seq;
             stages[1].record_forward(S.h_pos, S.h_emb, S.h_ple, 1, false, false, host_pack, &cpu_pool);
+            sess[0].seq_base[1] = stages[1].seq_base;
             CHECK(cudaEventRecord(S.ev[1], S.st[1]));
         }
         for (int si = 0; si < nstages; ++si) {
@@ -1019,6 +1498,7 @@ int main() {
         }
         CHECK(cudaSetDevice(stages.back().dev));
         CHECK(cudaEventSynchronize(S.ev[pp2 ? 1 : 0]));
+        wzy_trace("[boot] warmup forward done, resetting sessions\n");
         session_reset(S);
         for (auto& stg : stages) {
             stg.total_lookups = 0;
@@ -1027,6 +1507,7 @@ int main() {
         }
     }
 
+    wzy_trace("[boot] warmup complete, emitting READY\n");
     int total_vram_slots = 0;
     for (const auto& stg : stages) total_vram_slots += stg.cap;
     const double boot_s = std::chrono::duration<double>(
@@ -1150,7 +1631,8 @@ int main() {
             cv.wait_for(lk, std::chrono::milliseconds(50));
             continue;
         }
-        run_round(act);
+        if (g_mtp_enabled) run_round_mtp(act);
+        else run_round(act);
     }
 
     reader.join();

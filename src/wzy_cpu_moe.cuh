@@ -29,13 +29,29 @@ struct alignas(64) ColdLayerReq {
     alignas(64) float xs16[MAX_W * (NE / 16)];
 };
 
+// Multi-session variant of ColdLayerReq. The prefix (handshake + cold group list) is byte-identical,
+// but the activation staging area holds `WZY_COLD_MAX_SESS * MAX_W` rows, so ONE pool job can serve
+// every resident session's layer at once. Cast to `const ColdLayerReq*` for CpuMoePool::run -- the
+// offsets of `xq_perm` / `xs16` are the same, only the row capacity differs.
+static constexpr int WZY_COLD_MAX_SESS = 4;
+struct alignas(64) ColdLayerReqBig {
+    volatile uint32_t ready_seq;
+    volatile uint32_t cpu_done_seq;
+    volatile int n_cold;
+    int T;
+    int layer;
+    int cold_gkey[MAX_COLD_GROUPS];
+    int cold_cnt[MAX_COLD_GROUPS];
+    int cold_tok[MAX_COLD_GROUPS][GRP_MAX];
+    float cold_wt[MAX_COLD_GROUPS][GRP_MAX];
+    alignas(64) signed char xq_perm[WZY_COLD_MAX_SESS * MAX_W * NE];
+    alignas(64) float xs16[WZY_COLD_MAX_SESS * MAX_W * (NE / 16)];
+};
+
 // Device kernel: splits `total_k = T * TOPK` routed selections into:
 //   1) VRAM-resident groups (`slot >= 0`) -> `grp_slot, grp_cnt, grp_e, d_ngroups` (processed by GPU at 616 GB/s GDDR6)
 //   2) Cold host groups (`slot < 0`) -> UVA pinned `req` (processed in parallel by 16 AVX2+FMA CPU threads at 19 GB/s DDR3)
 // Also zeroes `res_swts[e]` when `dslots[e] < 0` so `moe_combine_shared_multi` on the GPU sums ONLY resident experts!
-// Stage A (README 7.12): advance the handshake epoch by one window's worth of layer ids. Enqueued at
-// the END of the window in the same stream, so every handshake kernel of the window has already read
-// the old base (a host-side write at window entry was racy -- take 3 of this experiment).
 __global__ void bump_epoch_kernel(unsigned int* epoch, unsigned int step) { *epoch += step; }
 
 __global__ void split_route_hit_cold_kernel(
@@ -46,10 +62,7 @@ __global__ void split_route_hit_cold_kernel(
     const signed char* __restrict__ eq16, const float* __restrict__ es16,
     ColdLayerReq* __restrict__ req, const uint32_t* __restrict__ d_epoch, int lay_off,
     int static_cap = 0, uint8_t* __restrict__ d_adapt_ref = nullptr, int* __restrict__ d_ncold_out = nullptr) {
-    // Stage A (README 7.12): handshake id from the device epoch (the window base) instead of a baked
-    // scalar, so the window is capturable as a CUDA graph. The epoch is bumped in-stream at the
-    // window end, so this value is constant for every kernel of the window.
-    const uint32_t seq_id = (*d_epoch) + (uint32_t) lay_off + 1u;
+    const uint32_t seq_id = (*d_epoch) + (uint32_t) lay_off + 1u;   // Stage A: epoch + layer offset
     const int eid = threadIdx.x; // 0..511
     const int total_k = T * TOPK;
     __shared__ int s_ncold;
@@ -162,10 +175,9 @@ __global__ void add_cold_out_kernel(float* __restrict__ comb, const float* __res
 }
 
 __global__ void wait_and_add_cold_out_kernel(float* __restrict__ comb, const volatile float* __restrict__ cold_out,
-                                             const volatile ColdLayerReq* __restrict__ req, const uint32_t* __restrict__ d_epoch,
-                                             int lay_off, int n,
+                                             const volatile ColdLayerReq* __restrict__ req, const uint32_t* __restrict__ d_epoch, int lay_off, int n,
                                              const int* __restrict__ d_ncold = nullptr) {
-    const uint32_t seq_id = (*d_epoch) + (uint32_t) lay_off + 1u;   // Stage A: identical to old `seq`
+    const uint32_t seq_id = (*d_epoch) + (uint32_t) lay_off + 1u;   // Stage A: epoch + layer offset
     if (d_ncold != nullptr) {
         if (*d_ncold <= 0) return; // 100% VRAM hit -> 1-cycle GPU L2 cache fast exit (ZERO PCIe traffic!)
     } else {
@@ -194,6 +206,26 @@ __global__ void wait_and_add_cold_out_kernel(float* __restrict__ comb, const vol
 // ==================================================================
 // HOST AVX2 + FMA NVFP4 COLD EXPERT ENGINE
 // ==================================================================
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <chrono>
+static inline double wzy_trace_t0() {
+    static const auto t0 = std::chrono::steady_clock::now();
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+}
+static inline void wzy_trace(const char* fmt, ...) {
+    const char* p = std::getenv("WZY_TRACE_FILE");
+    if (p == nullptr) return;   // tracing is opt-in only (no default file, no overhead in production)
+    FILE* f = std::fopen(p, "a");
+    if (!f) return;
+    std::fprintf(f, "[%8.2f] ", wzy_trace_t0());
+    va_list ap;
+    va_start(ap, fmt);
+    std::vfprintf(f, fmt, ap);
+    va_end(ap);
+    std::fclose(f);
+}
 struct alignas(64) CpuMoePool {
     int n_threads = 12;
     float ue_tab[256];
@@ -204,6 +236,8 @@ struct alignas(64) CpuMoePool {
     std::atomic<bool> stop_flag{false};
     alignas(64) std::atomic<uint32_t> work_seq{0};
     alignas(64) std::atomic<int> done_count{0};
+    alignas(64) std::atomic<uint64_t> done_total{0};
+    alignas(64) std::atomic<uint32_t> worker_seen[32];
     alignas(64) std::atomic<int> next_task1{0};
     alignas(64) std::atomic<int> next_task2{0};
     // Current job pointers
@@ -263,12 +297,14 @@ struct alignas(64) CpuMoePool {
                     if (stop_flag.load(std::memory_order_acquire) || cur_req == nullptr) break;
                     _mm_lfence();
                     last_seq = s;
+                    worker_seen[tid].store(s, std::memory_order_relaxed);
                     if (s & 2u) {
                         exec_phase2(tid);
                     } else {
                         exec_phase1(tid);
                     }
                     done_count.fetch_add(1, std::memory_order_acq_rel);
+                    done_total.fetch_add(1, std::memory_order_acq_rel);
                 }
             });
         }
@@ -587,6 +623,25 @@ struct alignas(64) CpuMoePool {
         }
     }
 
+    void wait_total(uint64_t tgt, const char* tag, uint32_t seq) {
+        const auto t0 = std::chrono::steady_clock::now();
+        uint64_t spins = 0;
+        while (done_total.load(std::memory_order_acquire) < tgt) {
+            _mm_pause();
+            if ((++spins & 0x0FFFFFFFull) == 0) {
+                const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                char ws[512]; int off = 0; ws[0] = 0;
+                for (int t = 1; t < n_threads && off < (int) sizeof(ws) - 16; ++t)
+                    off += std::snprintf(ws + off, sizeof(ws) - off, "%u,", worker_seen[t].load(std::memory_order_relaxed));
+                wzy_trace("[pool] STALL %s seq=%u el=%.1fs done_total=%llu tgt=%llu work_seq=%u next1=%d next2=%d n_cold=%d seen=[%s]\n",
+                          tag, seq, el, (unsigned long long) done_total.load(), (unsigned long long) tgt,
+                          work_seq.load(), next_task1.load(), next_task2.load(),
+                          cur_req ? cur_req->n_cold : -1, ws);
+                if (el > 45.0) { wzy_trace("[pool] FATAL stall >45s abort\n"); std::abort(); }
+            }
+        }
+    }
+
     void run(const ColdLayerReq* req, const uint8_t* host_pack, float* out_buf) {
         cur_req = req;
         cur_pack = host_pack;
@@ -598,17 +653,31 @@ struct alignas(64) CpuMoePool {
         uint32_t prev_s = work_seq.load(std::memory_order_relaxed) & ~3u;
         if (prev_s >= 0xFFFFFFF0u) prev_s = 0u;
         uint32_t s1 = prev_s + 1u;
+        const uint64_t tgt1 = done_total.load(std::memory_order_acquire) + (uint64_t) (n_threads - 1);
         work_seq.store(s1, std::memory_order_release);
+        const auto tq0 = std::chrono::steady_clock::now();
         exec_phase1(0);
-        while (done_count.load(std::memory_order_acquire) < n_threads - 1) _mm_pause();
+        const auto tq1 = std::chrono::steady_clock::now();
+        wait_total(tgt1, "phase1", s1);
+        const auto tq2 = std::chrono::steady_clock::now();
 
         // Dispatch Phase 2 (seq & 1 == 1, seq & 2 == 2)
         next_task2.store(0, std::memory_order_relaxed);
         done_count.store(0, std::memory_order_relaxed);
         uint32_t s2 = s1 + 2u;
+        const uint64_t tgt2 = done_total.load(std::memory_order_acquire) + (uint64_t) (n_threads - 1);
         work_seq.store(s2, std::memory_order_release);
         exec_phase2(0);
-        while (done_count.load(std::memory_order_acquire) < n_threads - 1) _mm_pause();
+        const auto tq3 = std::chrono::steady_clock::now();
+        wait_total(tgt2, "phase2", s2);
+        const auto tq4 = std::chrono::steady_clock::now();
+        if (std::getenv("WZY_POOL_PROF") != nullptr) {
+            auto ms = [](const std::chrono::steady_clock::time_point& a, const std::chrono::steady_clock::time_point& b) {
+                return std::chrono::duration<double, std::milli>(b - a).count();
+            };
+            wzy_trace("[poolrun] n_cold=%d T=%d p1=%.3f p1wait=%.3f p2=%.3f p2wait=%.3f\n",
+                      cur_req->n_cold, cur_req->T, ms(tq0, tq1), ms(tq1, tq2), ms(tq2, tq3), ms(tq3, tq4));
+        }
 
         work_seq.store(s2 + 1u, std::memory_order_release); // back to even (idle)
     }

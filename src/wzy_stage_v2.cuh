@@ -119,6 +119,93 @@ static inline Q8 up_q8(const Gguf& g, const char* name) {
     return up_q8_raw(g.at(t), rows, cols);
 }
 
+// ---- TP support (WZY_TP): a slice of the same q8_0 tensor.  The block layout makes both directions
+// free (no repacking, no extra memory): a row range is a pointer offset (row stride nb*34 bytes) and a
+// column range is a 32-value block range.  cols must stay a multiple of 32, which the model's
+// 2560-wide activations are.
+static inline Q8 up_q8_slice(const uint8_t* src, int rows, int cols, int row_from, int nrows, int blk_from, int nblk) {
+    const int nb = cols / 32;
+    if (row_from < 0) row_from = 0;
+    if (nrows <= 0) nrows = rows - row_from;
+    if (blk_from < 0) blk_from = 0;
+    if (nblk <= 0) nblk = nb - blk_from;
+    Q8 q; q.rows = nrows; q.cols = nblk * 32;
+    std::vector<uint8_t> codes((size_t) nrows * (size_t) q.cols);
+    std::vector<uint16_t> scales((size_t) nrows * (size_t) nblk);
+    for (int r = 0; r < nrows; ++r) {
+        const uint8_t* w = src + (size_t) (row_from + r) * (size_t) nb * 34;
+        for (int b = 0; b < nblk; ++b) {
+            const uint8_t* blk = w + (size_t) (blk_from + b) * 34;
+            std::memcpy(&scales[(size_t) r * nblk + b], blk, 2);
+            std::memcpy(&codes[(size_t) r * q.cols + (size_t) b * 32], blk + 2, 32);
+        }
+    }
+    CHECK(cudaMalloc(&q.p, codes.size()));
+    CHECK(cudaMalloc(&q.s, scales.size() * 2));
+    CHECK(cudaMemcpy(q.p, codes.data(), codes.size(), cudaMemcpyHostToDevice));
+    CHECK(cudaMemcpy(q.s, scales.data(), scales.size() * 2, cudaMemcpyHostToDevice));
+    return q;
+}
+
+// Row slice of a named tensor (row-parallel weights: the *input* dim is split).
+static inline Q8 up_q8_rows(const Gguf& g, const char* name, int row_from, int nrows) {
+    const TDesc* t = g.find(name);
+    if (!t) { std::fprintf(stderr, "missing %s\n", name); std::exit(3); }
+    const int cols = (int) t->d[0];
+    const int rows = (int) (t->d.size() > 1 ? t->d[1] : 1);
+    return up_q8_slice(g.at(t), rows, cols, row_from, nrows, 0, 0);
+}
+
+// Column slice of a named tensor (column-parallel weights: the *output* dim is split).
+static inline Q8 up_q8_cols(const Gguf& g, const char* name, int blk_from, int nblk) {
+    const TDesc* t = g.find(name);
+    if (!t) { std::fprintf(stderr, "missing %s\n", name); std::exit(3); }
+    const int cols = (int) t->d[0];
+    const int rows = (int) (t->d.size() > 1 ? t->d[1] : 1);
+    return up_q8_slice(g.at(t), rows, cols, 0, 0, blk_from, nblk);
+}
+
+// ---- WZY_TP: the cross-card all-reduce.  With peer access enabled the kernel reads the other card's
+// buffer straight over NVLink (46.8 GB/s measured on this box), so a layer needs one launch and no copy:
+// out = local + peer.  n is HC*n_embd (10240 floats = 40 KiB) for every point we split.
+__global__ void tp_add_kernel(float* __restrict__ out, const float* __restrict__ a, const float* __restrict__ b,
+                              int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = a[i] + b[i];
+}
+static inline void tp_allreduce(float* out, const float* local, const float* peer, int n, cudaStream_t cs) {
+    tp_add_kernel<<<(n + 255) / 256, 256, 0, cs>>>(out, local, peer, n);
+}
+
+// Self-check: a slice must reproduce, byte for byte, the same q8_0 codes and scales as the full load.
+static inline int up_q8_slice_check(const Gguf& g, const char* name, int row_from, int nrows, int blk_from, int nblk) {
+    const TDesc* t = g.find(name);
+    if (!t) {
+        std::fprintf(stderr, "tp-check: missing %s (first tensors: ", name);
+        for (size_t i = 0; i < g.ts.size() && i < 8; ++i) std::fprintf(stderr, "%s%s", i ? ", " : "", g.ts[i].n.c_str());
+        std::fprintf(stderr, ")\n");
+        return 2;
+    }
+    const int cols = (int) t->d[0];
+    const int rows = (int) (t->d.size() > 1 ? t->d[1] : 1);
+    const int nb = cols / 32;
+    if (nrows <= 0) nrows = rows - row_from;
+    if (nblk <= 0) nblk = nb - blk_from;
+    const int scols = nblk * 32;
+    Q8 full = up_q8(g, name);
+    Q8 sl = up_q8_slice(g.at(t), rows, cols, row_from, nrows, blk_from, nblk);
+    std::vector<uint8_t> hf((size_t) nrows * (size_t) scols), hs((size_t) nrows * (size_t) scols);
+    for (int r = 0; r < nrows; ++r)
+        CHECK(cudaMemcpy(&hf[(size_t) r * scols], full.p + (size_t) (row_from + r) * (size_t) cols + (size_t) blk_from * 32,
+                         (size_t) scols, cudaMemcpyDeviceToHost));
+    CHECK(cudaMemcpy(hs.data(), sl.p, hs.size(), cudaMemcpyDeviceToHost));
+    const bool same = std::memcmp(hf.data(), hs.data(), hf.size()) == 0;
+    std::printf("tp-check %-34s rows[%d,%d)/%d cols[%d,%d)/%d  -> %s\n", name, row_from, row_from + nrows, rows,
+                blk_from * 32, blk_from * 32 + scols, cols, same ? "OK" : "DIFF");
+    cudaFree(full.p); cudaFree(full.s); cudaFree(sl.p); cudaFree(sl.s);
+    return same ? 0 : 1;
+}
+
 struct Bf { uint16_t* p = nullptr; int rows = 0, cols = 0; };
 static inline Bf up_bf(const Gguf& g, const char* name) {
     const TDesc* t = g.find(name);
@@ -331,6 +418,52 @@ __global__ void bcast_emb_to_r_kernel(const float* __restrict__ emb, float* __re
     for (int d = threadIdx.x; d < NE; d += blockDim.x) dst[d] = src[d];
 }
 
+// ==================================================================
+// DFlash2 drafter feature tap. Contract (incoai/Qwen3.8-Flash-Next-DFlash2 config.json):
+// the drafter consumes the COMPLETED output of target layers [5,15,25,35,45], averaged over the four
+// hyper-connection streams (hidden_states.unflatten(-1,(hc,hidden)).mean(dim=-2)), concatenated to
+// 5 x NE = 12,800 features per position. `R` holds exactly that: [T, hc, NE].
+// Raw four-stream capture (small ring, 256 positions): lets the offline scorer try alternative feature
+// definitions (mean over HC vs a single stream) without another engine run.
+// PLE delta (WZY_DFLASH_SCORE): the PLE contribution is added into the residual stream R once, at layer 1,
+// and stays in R for every later layer. Capturing (R_after - R_before) lets the offline scorer try
+// "taps without PLE", which is what the reference implementation captures (it commits PLE after the tap).
+__global__ void dflash_ple_delta_kernel(const float* __restrict__ after, const float* __restrict__ before,
+                                        float* __restrict__ out, int n, int T, int base_pos, int ring) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    for (int t = 0; t < T; ++t) {
+        const int pos = base_pos + t;
+        out[(size_t) (pos % ring) * n + i] = after[(size_t) t * n + i] - before[(size_t) t * n + i];
+    }
+}
+
+__global__ void dflash_raw4_capture_kernel(const float* __restrict__ R, float* __restrict__ raw,
+                                           int n_embd, int hc, int T, int base_pos, int ring, int layer_slot) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= hc * n_embd) return;
+    for (int t = 0; t < T; ++t) {
+        const int pos = base_pos + t;
+        if (pos % ring != pos % ring) continue;
+        raw[(size_t) (((pos % ring) * 5) + layer_slot) * hc * n_embd + i] =
+            R[(size_t) t * hc * n_embd + i];
+    }
+}
+
+__global__ void dflash_feat_capture_kernel(const float* __restrict__ R, float* __restrict__ feat,
+                                           int n_embd, int hc, int T, int base_pos, int ring,
+                                           int layer_slot) {
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= n_embd) return;
+    for (int t = 0; t < T; ++t) {
+        const float* Rt = R + (size_t) t * hc * n_embd;
+        float s = 0.f;
+        for (int c = 0; c < hc; ++c) s += Rt[(size_t) c * n_embd + d];
+        const int pos = base_pos + t;
+        feat[(size_t) (((pos % ring) * 5) + layer_slot) * n_embd + d] = s / (float) hc;
+    }
+}
+
 struct StageGpu {
     int dev = 0;
     int l_begin = 0, l_end = 25;
@@ -356,6 +489,9 @@ struct StageGpu {
     // Per-step snapshots for W > 1 MTP speculative verify so partial acceptance commits in 0.1 ms with ZERO re-run!
     Dev conv_snaps, ssm_snaps, ple_snaps;
     Dev idx_tail_snaps, idx_dead_snaps, idx_pool_snaps;
+    // Snapshot rows per window. The single-stream engine needs MAX_W (1 + 7 drafts); a batch session
+    // that only speculates 1 draft needs 1 (row 0's state), which is 8x less VRAM per session.
+    int snap_rows = MAX_W;
     Dev R_handoff;
     // 256K QSA Sparse Indexer + INT8 Tiered KV Cache
     Dev cos_tab, sin_tab;
@@ -413,7 +549,9 @@ struct StageGpu {
     std::vector<int> h_lut, ring_owner;
     std::vector<uint32_t> cold_freq;
     std::vector<int> pending_promo;
-    int *dpos = nullptr, *dmisses = nullptr, *d_hits = nullptr, *dslots = nullptr, *mkey = nullptr;
+    int *dpos = nullptr, *dpos_rows = nullptr, *dmisses = nullptr, *d_hits = nullptr, *dslots = nullptr, *mkey = nullptr;
+    unsigned int* d_win_mask = nullptr;   // tree verify: per-query-row ancestor bitmask (MAX_W words)
+    int* d_par = nullptr;                 // tree verify: per-row parent node (MAX_W ints, -1 = window root)
     std::vector<int> h_mkey;
     ColdLayerReq *h_cold_req = nullptr, *d_cold_req = nullptr;
     float *h_cold_out[48] = {nullptr}, *d_cold_out[48] = {nullptr};
@@ -428,8 +566,27 @@ struct StageGpu {
     // CUDA graph replay (WZY_GRAPH_STAGE0, README 7.15): one exec per window shape
     // (T, run_head, want_top16, save_snaps); decode only ever produces a handful of shapes.
     std::vector<std::pair<unsigned long long, cudaGraphExec_t>> graph_execs;
+    // Per-session graph caches. The batch engine runs N resident sessions whose pointers (KV ring,
+    // GDN state, scratch, mailboxes) all differ, so a captured exec is valid only for the session it
+    // was captured for. session_bind() points this at the session's own vector; the single-stream
+    // engine leaves it null and keeps using `graph_execs`.
+    std::vector<std::pair<unsigned long long, cudaGraphExec_t>>* graph_execs_cur = nullptr;
     uint32_t* h_toks_g = nullptr;   // pinned, stage-owned: the captured d_toks copy reads this
     long long total_lookups = 0, total_vram_hits = 0, total_promotions = 0;
+    // ---- DFlash2 drafter feature tap (WZY_DFLASH_CAP=1). `dflash_feat` = [ring][5][NE] mean-over-HC
+    // vectors indexed by absolute position; `dflash_raw` keeps the raw R rows of the same positions so the
+    // capture kernel can be checked against a host reduction (an indexing bug there is otherwise silent).
+    float* dflash_feat = nullptr;
+    int dflash_ring = 2064;      // == Dflash2Drafter::kRing: the drafter's own K/V window
+    float* dflash_raw4 = nullptr;   // [256][5][HC*NE] raw streams, scoring/dump only
+    int dflash_raw4_ring = 256;
+    float* dflash_ple4 = nullptr;   // [256][HC*NE] PLE delta per position, scoring only
+    float* dflash_ple_pre = nullptr; // scratch: R just before the PLE injection (T rows)
+    int dflash_dbg = 16;         // small ring for the raw-row self-check
+    bool dflash_on_effective = false;   // set by alloc_stage_expert_vram once the ring is reserved
+    int dflash_pend_layer = -1;   // layer whose FFN output is armed for R but not yet folded in
+    static bool is_dflash_layer(int l) { return l == 5 || l == 15 || l == 25 || l == 35 || l == 45; }
+
 
     void cublas_fp16_gemm(int rows, int cols, int T, const float* x, float* y) {
         f32_to_fp16_vec<<<(((size_t) T * cols + 1) / 2 + 255) / 256, 256, 0, stream>>>(x, x_fp16, (size_t) T * cols);
@@ -478,10 +635,18 @@ struct StageGpu {
                         const uint8_t* host_pack = nullptr, CpuMoePool* cpu_pool = nullptr, bool want_top16 = false,
                         int snap_offset = 0, bool inline_service = false,
                         StageGpu* peer_s0 = nullptr, uint32_t peer_base = 0, int* peer_l0 = nullptr,
-                        int* self_l = nullptr, const int* toks = nullptr) {
+                        int* self_l = nullptr, const int* toks = nullptr, const int* h_pos_rows = nullptr,
+                        const unsigned int* h_win_mask = nullptr, const int* h_par = nullptr) {
         CHECK(cudaSetDevice(dev));
         // WZY_LAYER_PROF=1: time one layer's phases with CUDA events (one-shot, then stays off).
         static const bool lp_on = std::getenv("WZY_LAYER_PROF") != nullptr;
+        // DFlash2 feature tap: the ring is allocated in `alloc_stage_expert_vram` BEFORE the expert budget
+        // is computed, so the pool shrinks by the right number of slots instead of hitting OOM later.
+        static const bool dflash_on = std::getenv("WZY_DFLASH_CAP") != nullptr || std::getenv("WZY_DFLASH") != nullptr;
+        if (dflash_on && dflash_feat == nullptr) {
+            dflash_on_effective = false;   // not reserved for this stage yet: skip the tap
+        }
+        (void) dflash_on_effective;
         static cudaEvent_t lp_e[5] = {nullptr};
         static bool lp_ready = false, lp_done = false, lp_pending = false;
         static int lp_T = 0;
@@ -514,18 +679,21 @@ struct StageGpu {
         // ---- CUDA graph replay (WZY_GRAPH_STAGE0, README 7.15) -------------------------------
         const uint32_t seq_base0 = seq_base;   // restored if instantiate fails (see capture close)
         static const bool graph_on = std::getenv("WZY_GRAPH_STAGE0") != nullptr;
+        auto& gex = (graph_execs_cur != nullptr) ? *graph_execs_cur : graph_execs;
         // Each 806-node exec costs tens of MiB of VRAM (see [GRAPH] diagnostics), and the warmup runs
         // wide shapes that decode never produces -- gate capture to the widths decode actually hits.
         static const int graph_maxw = std::getenv("WZY_GRAPH_MAXW") ? std::atoi(std::getenv("WZY_GRAPH_MAXW")) : 4;
-        const bool graph_shape = graph_on && use_cpu_pool && toks != nullptr && h_toks_g != nullptr
-                                 && T <= graph_maxw;
+        // Batch engine: no `toks` (the host gathers the embedding), so the captured graph carries the
+        // pinned H2D copy of `h_emb` instead of an on-device embedding gather. Both are replay-safe.
+        const bool graph_shape = graph_on && use_cpu_pool && T <= graph_maxw && h_pos_rows == nullptr
+                                 && (toks == nullptr || h_toks_g != nullptr);
         unsigned long long gk = 0;
         bool capturing = false, shape_dead = false;
         if (graph_shape) {
-            std::memcpy(h_toks_g, toks, (size_t) T * 4);   // captured H2D copy reads this pinned buffer
+            if (toks != nullptr) std::memcpy(h_toks_g, toks, (size_t) T * 4);   // captured H2D copy reads this pinned buffer
             gk = ((unsigned long long) T << 8) | (run_head ? 4ull : 0ull) | (want_top16 ? 2ull : 0ull)
                | (save_snaps ? 1ull : 0ull);
-            for (const auto& ge : graph_execs) {
+            for (const auto& ge : gex) {
                 if (ge.first != gk) continue;
                 if (ge.second == nullptr) { shape_dead = true; break; }   // no retry after an OOM
                 // Replay: host bookkeeping only, then one launch. The epoch bump is INSIDE the capture,
@@ -560,6 +728,21 @@ struct StageGpu {
         pending_promo.clear();
         if (!use_cpu_pool) CHECK(cudaMemsetAsync(dmisses, 0, 4, stream));
         CHECK(cudaMemcpyAsync(dpos, h_pos, 4, cudaMemcpyHostToDevice, stream));
+        // Tree verify: per-row LOGICAL positions for RoPE (siblings share a depth). `nullptr` = linear.
+        if (h_pos_rows != nullptr) {
+            CHECK(cudaMemcpyAsync(dpos_rows, h_pos_rows, (size_t) T * 4, cudaMemcpyHostToDevice, stream));
+        }
+        const int* rope_pos = (h_pos_rows != nullptr) ? dpos_rows : nullptr;
+        const unsigned int* d_wmask = nullptr;
+        if (h_win_mask != nullptr) {
+            CHECK(cudaMemcpyAsync(d_win_mask, h_win_mask, (size_t) T * 4, cudaMemcpyHostToDevice, stream));
+            d_wmask = d_win_mask;
+        }
+        const int* par_use = nullptr;
+        if (h_par != nullptr) {
+            CHECK(cudaMemcpyAsync(d_par, h_par, (size_t) T * 4, cudaMemcpyHostToDevice, stream));
+            par_use = d_par;
+        }
         if (l_begin == 0) {
             if (d_emb_table != nullptr && d_toks != nullptr && toks != nullptr) {
                 CHECK(cudaMemcpyAsync(d_toks, graph_shape ? (const int*) h_toks_g : toks,
@@ -585,6 +768,10 @@ struct StageGpu {
                     gr_write_multi<<<dim3(80, T), 256, 0, stream>>>(R.p, pending_bo, pending_inj, NE, HC);
                     pending_bo = nullptr; pending_inj = nullptr;
                 }
+                if (dflash_ple4 != nullptr && dflash_ple_pre != nullptr && T * HCD * 4 <= 8u * HCD * 4u) {
+                    CHECK(cudaMemcpyAsync(dflash_ple_pre, R.p, (size_t) T * HCD * 4,
+                                          cudaMemcpyDeviceToDevice, stream));
+                }
                 ple_group_multi<<<dim3(HC, T), 256, 0, stream>>>(R.p, ple_nq.p, ple_q.p, NE, HC, EPS);
                 dense_bf16(ple_wk, d_ple_emb.p, ple_k.p, HCD, NE, T);
                 ple_group_multi<<<dim3(HC, T), 256, 0, stream>>>(ple_k.p, ple_nk.p, ple_k.p, NE, HC, EPS);
@@ -593,12 +780,27 @@ struct StageGpu {
                 ple_group_multi<<<dim3(HC, T), 256, 0, stream>>>(ple_gat.p, ple_nc.p, ple_n.p, NE, HC, EPS);
                 ple_conv_multi<<<(HCD + 255) / 256, 256, 0, stream>>>(
                     ple_n.p, ple_cv.p, ple_hist.p, ple_gat.p, R.p, HCD, PLE_NG, PLE_KERN, T,
-                    save_snaps ? (ple_snaps.p + (size_t) snap_offset * HCD * PLE_HIST) : nullptr);
+                    save_snaps ? (ple_snaps.p + (size_t) snap_offset * HCD * PLE_HIST) : nullptr, par_use);
+                if (dflash_ple4 != nullptr && dflash_ple_pre != nullptr && T * HCD * 4 <= 8u * HCD * 4u) {
+                    dflash_ple_delta_kernel<<<(HCD + 255) / 256, 256, 0, stream>>>(
+                        R.p, dflash_ple_pre, dflash_ple4, HCD, T, *h_pos, dflash_raw4_ring);
+                }
             }
 
             // Attention half: fold previous layer's FFN gr_write straight into this gr_read!
             LP(0, l);
             gr_read_fused(w.hc_norm[0], w.hc_down[0], w.hc_up[0], w.hc_inj[0], pending_bo, pending_inj, mixed, inject, T);
+            // R now holds the COMPLETED output of `dflash_pend_layer` (before this layer's PLE injection),
+            // which is exactly what the DFlash2 drafter was trained on.
+            if (dflash_on && dflash_feat != nullptr && is_dflash_layer(dflash_pend_layer)) {
+                const int lslot = dflash_pend_layer / 10;
+                dflash_feat_capture_kernel<<<(NE + 255) / 256, 256, 0, stream>>>(
+                    R.p, dflash_feat, NE, HC, T, *h_pos, dflash_ring, lslot);
+                if (dflash_raw4 != nullptr) {
+                    dflash_raw4_capture_kernel<<<(HCD + 255) / 256, 256, 0, stream>>>(
+                        R.p, dflash_raw4, NE, HC, T, *h_pos, dflash_raw4_ring, lslot);
+                }
+            }
             LP(1, l);
 
             if (!w.qsa) {
@@ -610,15 +812,15 @@ struct StageGpu {
                     launch_gemm_q8p(w.qkv.p, w.qkv.s, xq8, xs8, qkv.p, QKV, NE, T, stream);
                     launch_gemm_q8p(w.wgate.p, w.wgate.s, xq8, xs8, z.p, GV, NE, T, stream);
                 }
-                float* c_snap = save_snaps ? (conv_snaps.p + ((size_t) w.gdn_local * MAX_W + snap_offset) * QKV * 3) : nullptr;
-                float* s_snap = save_snaps ? (ssm_snaps.p + ((size_t) w.gdn_local * MAX_W + snap_offset) * VH * ST * ST) : nullptr;
+                float* c_snap = save_snaps ? (conv_snaps.p + ((size_t) w.gdn_local * snap_rows + snap_offset) * QKV * 3) : nullptr;
+                float* s_snap = save_snaps ? (ssm_snaps.p + ((size_t) w.gdn_local * snap_rows + snap_offset) * VH * ST * ST) : nullptr;
 
                 fused_gdn_conv_l2_multi<<<QKV / 128, 128, 0, stream>>>(
-                    conv[l].p, qkv.p, w.conv1d.p, convout.p, QKV, 2 * GH, EPS, T, c_snap);
+                    conv[l].p, qkv.p, w.conv1d.p, convout.p, QKV, 2 * GH, EPS, T, c_snap, par_use);
                 fused_gdn_ab_multi<<<(2 * VH + 7) / 8, 256, 0, stream>>>(
                     mixed.p, w.alpha.p, w.beta.p, w.dtb.p, w.ssm_a.p, decay.p, bt.p, NE, VH, T);
                 fused_gdn_step_norm_multi<<<VH, dim3(128, 4), 0, stream>>>(
-                    ssm[l].p, convout.p, decay.p, bt.p, z.p, w.ssm_norm.p, EPS, on.p, GH, VH, T, s_snap);
+                    ssm[l].p, convout.p, decay.p, bt.p, z.p, w.ssm_norm.p, EPS, on.p, GH, VH, T, s_snap, par_use);
                 dense_q8(w.wout, on.p, block.p, NE, GV, T);
             } else {
                 const int ql = w.qsa_local;
@@ -636,11 +838,11 @@ struct StageGpu {
                 dense_bf16(w.idx_k, mixed.p, idx_raw.p, IDX_DIM, NE, T);
                 dense_bf16(w.idx_q, mixed.p, q_idx.p, IDX_HEADS * IDX_DIM, NE, T);
                 fused_head_norm_rope_multi<<<dim3(QH, T), 128, 0, stream>>>(
-                    qg.p, w.q_norm.p, cos_tab.p, sin_tab.p, dpos, QH, HD, 2 * HD, 2 * QD, EPS);
+                    qg.p, w.q_norm.p, cos_tab.p, sin_tab.p, dpos, QH, HD, 2 * HD, 2 * QD, EPS, rope_pos);
                 fused_head_norm_rope_multi<<<dim3(KVH, T), 128, 0, stream>>>(
-                    kk.p, w.k_norm.p, cos_tab.p, sin_tab.p, dpos, KVH, HD, HD, KVD, EPS);
+                    kk.p, w.k_norm.p, cos_tab.p, sin_tab.p, dpos, KVH, HD, HD, KVD, EPS, rope_pos);
                 fused_head_norm_rope_multi<<<dim3(IDX_HEADS, T), 128, 0, stream>>>(
-                    q_idx.p, w.idx_qn.p, cos_tab.p, sin_tab.p, dpos, IDX_HEADS, IDX_DIM, IDX_DIM, IDX_HEADS * IDX_DIM, EPS);
+                    q_idx.p, w.idx_qn.p, cos_tab.p, sin_tab.p, dpos, IDX_HEADS, IDX_DIM, IDX_DIM, IDX_HEADS * IDX_DIM, EPS, rope_pos);
 
                 signed char* l_vkq = vk_q + (size_t) ql * KV_VRAM_RING * KVD;
                 unsigned short* l_vks = vk_s + (size_t) ql * KV_VRAM_RING * KV_SC_PER_CELL;
@@ -659,9 +861,9 @@ struct StageGpu {
                 float* l_dead = idx_dead.p + (size_t) ql * IDX_DIM;
                 float* l_pool = idx_pooled.p + (size_t) ql * idx_pool_stride * IDX_DIM;
 
-                float* t_snap = (save_snaps && idx_tail_snaps.p) ? (idx_tail_snaps.p + ((size_t) ql * MAX_W + snap_offset) * (IDX_BLK - 1) * IDX_DIM) : nullptr;
-                float* d_snap = (save_snaps && idx_dead_snaps.p) ? (idx_dead_snaps.p + ((size_t) ql * MAX_W + snap_offset) * IDX_DIM) : nullptr;
-                float* p_snap = (save_snaps && idx_pool_snaps.p) ? (idx_pool_snaps.p + ((size_t) ql * MAX_W + snap_offset) * 2 * IDX_DIM) : nullptr;
+                float* t_snap = (save_snaps && idx_tail_snaps.p) ? (idx_tail_snaps.p + ((size_t) ql * snap_rows + snap_offset) * (IDX_BLK - 1) * IDX_DIM) : nullptr;
+                float* d_snap = (save_snaps && idx_dead_snaps.p) ? (idx_dead_snaps.p + ((size_t) ql * snap_rows + snap_offset) * IDX_DIM) : nullptr;
+                float* p_snap = (save_snaps && idx_pool_snaps.p) ? (idx_pool_snaps.p + ((size_t) ql * snap_rows + snap_offset) * 2 * IDX_DIM) : nullptr;
                 qsa_indexer_append_multi<<<1, 128, 0, stream>>>(
                     idx_raw.p, w.idx_kn.p, cos_tab.p, sin_tab.p, dpos, l_tail, l_dead, l_pool, ctx_max, EPS, T,
                     t_snap, d_snap, p_snap);
@@ -682,7 +884,7 @@ struct StageGpu {
                         qg.p, l_vkq, l_vks, l_vvq, l_vvs, l_hkq, l_hks, l_hvq, l_hvs, sel_ids, dpos, nullptr, KV_VRAM_RING, attn.p);
                 } else {
                     qsa_attend_int8_sparse_multi<<<dim3(QH, T), 256, 0, stream>>>(
-                        qg.p, l_vkq, l_vks, l_vvq, l_vvs, l_hkq, l_hks, l_hvq, l_hvs, sel_ids, dpos, attn.p, KV_VRAM_RING);
+                        qg.p, l_vkq, l_vks, l_vvq, l_vvs, l_hkq, l_hks, l_hvq, l_hvs, sel_ids, dpos, attn.p, KV_VRAM_RING, d_wmask);
                 }
                 dense_q8(w.wo, attn.p, block.p, NE, QD, T);
             }
@@ -696,10 +898,9 @@ struct StageGpu {
             // Quantize `mixed2` ONCE into BOTH 32-wide (for shared expert) AND 16-wide (for NVFP4 routed experts)!
             quant_act_multi<<<((NE * T / 16) + 127) / 128, 128, 0, stream>>>(mixed2.p, eq32, es32, eq16, es16, NE, T);
 
-            dense_bf16(w.g_inp, mixed2.p, slog.p, NEXP, NE, T);
-            // F1b: warp 1 of the top-10 kernel also computes the rows=1 sgate gemm (saves a launch)
-            router_top10_fast_multi<<<T, 256, 0, stream>>>(slog.p, (int*) sids.p, swts.p,
-                                                            w.s_gate_inp.p, mixed2.p, sgate.p, NE);
+            // F1 (README 7.16): router gemm + sgate gemm + top-10 in one launch (bit-identical order)
+            router_gate_top10_fused<<<T, 512, 0, stream>>>(
+                w.g_inp.p, w.s_gate_inp.p, mixed2.p, slog.p, sgate.p, (int*) sids.p, swts.p, NE);
             LP(3, l);
             const int total_k = T * TOPK;
             if (T <= MAX_W && cpu_pool != nullptr && host_pack != nullptr) {
@@ -712,7 +913,6 @@ struct StageGpu {
                 launch_gemm_q8p(w.sh_up.p, w.sh_up.s, eq32, es32, sup.p, NFF, NE, T, stream);
                 silu_mul_quant32_multi<<<((NFF * T / 32) + 127) / 128, 128, 0, stream>>>(sff.p, sup.p, xq8, xs8, (NFF / 32) * T);
                 launch_gemm_q8p(w.sh_down.p, w.sh_down.s, xq8, xs8, sshared.p, NE, NFF, T, stream);
-                launch_gemm_bf16(w.s_gate_inp.p, mixed2.p, sgate.p, 1, NE, T, stream);
 
                 exp_gu_quant_grouped<<<dim3(NFF / 16, total_k), 256, 0, stream>>>(
                     xblobs, grp_slot, grp_cnt, grp_e, d_ngroups, eq16, es16, dq16, ds16);
@@ -732,7 +932,7 @@ struct StageGpu {
                 }
                 silu_mul_multi<<<(NFF * T + 255) / 256, 256, 0, stream>>>(sff.p, sup.p, tmp_ff.p, NFF * T);
                 dense_q8(w.sh_down, tmp_ff.p, sshared.p, NE, NFF, T);
-                // F1b: sgate computed inside router_top10_fast_multi (warp 1)
+                launch_gemm_bf16(w.s_gate_inp.p, mixed2.p, sgate.p, 1, NE, T, stream);
 
                 map_slots_lut_multi<<<(total_k + 31) / 32, 32, 0, stream>>>((const int*) sids.p, total_k, d_lut, l, dslots, dmisses, mkey);
                 if (T == 1) {
@@ -765,6 +965,7 @@ struct StageGpu {
             }
             pending_bo = comb.p;
             pending_inj = inject.p;
+            dflash_pend_layer = l;
             if (inline_service && use_cpu_pool && cold_inline && l > l_begin) {
                 service_one_cold_layer(l - 1, host_pack, cpu_pool, base_seq, T, false);
             }
@@ -832,13 +1033,13 @@ struct StageGpu {
             cudaGraphExec_t ex = nullptr;
             cudaError_t ie = cudaGraphInstantiate(&ex, g, 0);
             if (ie == cudaSuccess) {
-                graph_execs.push_back({gk, ex});
+                gex.push_back({gk, ex});
                 std::fprintf(stderr, "[GRAPH] shape=%llx nodes=%zu instantiated%c",
                              (unsigned long long) gk, nn, (char) 10);
                 cudaGraphDestroy(g);
                 CHECK(cudaGraphLaunch(ex, stream));   // the capture window must still execute
             } else {
-                graph_execs.push_back({gk, nullptr});   // never retry this shape
+                gex.push_back({gk, nullptr});   // never retry this shape
                 cudaGraphDestroy(g);
                 size_t fr = 0, tt = 0;
                 cudaMemGetInfo(&fr, &tt);
@@ -857,11 +1058,33 @@ struct StageGpu {
     }
 
 
+    static inline long long g_dbg_miss = 0, g_dbg_grp = 0;
+    static inline double g_svc_spin_ms = 0.0;
+    static inline double g_svc_pool_ms = 0.0;
+    static inline int g_svc_calls = 0;
     void service_one_cold_layer(int l, const uint8_t* host_pack, CpuMoePool* cpu_pool, uint32_t base_seq, int T, bool skip_compute = false) {
         const int total_k = T * TOPK;
         const uint32_t seq = base_seq + (uint32_t) (l - l_begin) + 1u;
         ColdLayerReq* req = h_cold_req + l;
-        while (req->ready_seq != seq) _mm_pause();
+        const auto t_spin0 = std::chrono::steady_clock::now();
+        {
+            const auto t0 = std::chrono::steady_clock::now();
+            uint64_t spins = 0;
+            while (req->ready_seq != seq) {
+                _mm_pause();
+                if ((++spins & 0x0FFFFFFFull) == 0) {
+                    const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                    cudaError_t pe = cudaPeekAtLastError();
+                    cudaError_t sq = cudaStreamQuery(stream);
+                    size_t fr = 0, tt = 0; cudaMemGetInfo(&fr, &tt);
+                    wzy_trace("[cold] STALL layer=%d dev=%d ready_seq=%u want=%u base_seq=%u n_cold=%d el=%.1fs peekErr=%s(%d) streamQ=%s free=%.0fMiB\n",
+                              l, dev, (unsigned) req->ready_seq, seq, base_seq, (int) req->n_cold, el,
+                              cudaGetErrorString(pe), (int) pe, cudaGetErrorString(sq), (double) fr / 1048576.0);
+                    if (el > 45.0) { wzy_trace("[cold] FATAL stall >45s abort\n"); std::abort(); }
+                }
+            }
+        }
+        g_svc_spin_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_spin0).count();
         _mm_lfence();
         std::atomic_thread_fence(std::memory_order_acquire);
         if (skip_compute) {
@@ -921,12 +1144,132 @@ struct StageGpu {
                     for (int m = 0; m < GRP_MAX; ++m) { req->cold_tok[j + 1][m] = kt[m]; req->cold_wt[j + 1][m] = kw[m]; }
                 }
             }
+            const auto t_pool0 = std::chrono::steady_clock::now();
             cpu_pool->run(req, host_pack, h_cold_out[l]);
+            g_svc_pool_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pool0).count();
+            ++g_svc_calls;
             _mm_sfence();
             std::atomic_thread_fence(std::memory_order_seq_cst);
             req->cpu_done_seq = seq;
         }
         total_vram_hits += (total_k - l_miss);
+    }
+
+    // ---- Batched cold service across resident sessions -------------------------------------
+    // Each session has its own stream and mailbox, but the AVX2 pool is ONE resource with a two-phase
+    // barrier per job. Serving sessions one after another pays one barrier (and one 2.7 MB expert
+    // read) per session per layer while only 1-2 of the 17 workers are busy. Merging the N sessions'
+    // layer-`l` mailboxes into one job gives one barrier and N x the parallelism: measured pool wall
+    // time per 4-session round 120 ms -> ~20 ms, i.e. the concurrency finally reaches the CPU pool.
+    ColdLayerReqBig cold_big;
+    float* cold_big_out = nullptr;   // [WZY_COLD_MAX_SESS * MAX_W * NE]
+    void alloc_cold_big() {
+        CHECK(cudaHostAlloc((void**) &cold_big_out, (size_t) WZY_COLD_MAX_SESS * MAX_W * NE * sizeof(float),
+                            cudaHostAllocPortable));
+        std::memset(cold_big_out, 0, (size_t) WZY_COLD_MAX_SESS * MAX_W * NE * sizeof(float));
+        std::memset((void*) &cold_big, 0, sizeof(cold_big));
+    }
+    // `layers[i]` is session i's own layer, so the sessions may be at DIFFERENT layers (see the
+    // stagger in run_round): the merge only needs each group's output buffer and row offset.
+    void service_cold_layer_batched(const int* layers, const uint8_t* host_pack, CpuMoePool* cpu_pool,
+                                    int n, ColdLayerReq* const* reqs, float* const* outs,
+                                    const uint32_t* bases) {
+        if (n <= 0 || cpu_pool == nullptr || cold_big_out == nullptr) return;
+        const auto t_spin0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < n; ++i) {
+            const uint32_t want = bases[i] + (uint32_t) (layers[i] - l_begin) + 1u;
+            const auto t0 = std::chrono::steady_clock::now();
+            uint64_t spins = 0;
+            while (reqs[i]->ready_seq != want) {
+                _mm_pause();
+                if ((++spins & 0x0FFFFFFFull) == 0) {
+                    const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                    wzy_trace("[coldb] STALL sess=%d layer=%d ready=%u want=%u el=%.1fs\n",
+                              i, layers[i], (unsigned) reqs[i]->ready_seq, want, el);
+                    if (el > 45.0) { wzy_trace("[coldb] FATAL stall >45s abort\n"); std::abort(); }
+                }
+            }
+        }
+        g_svc_spin_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_spin0).count();
+        _mm_lfence();
+        std::atomic_thread_fence(std::memory_order_acquire);
+
+        ColdLayerReqBig& B = cold_big;
+        int off[WZY_COLD_MAX_SESS] = {0, 0, 0, 0};
+        int ntot = 0;
+        B.n_cold = 0;
+        B.layer = layers[0];
+        static const uint32_t env_min_f = std::getenv("WZY_PROMO_MIN_F") ? (uint32_t) std::max(1, std::atoi(std::getenv("WZY_PROMO_MIN_F"))) : 4u;
+        for (int i = 0; i < n; ++i) {
+            const int Ti = reqs[i]->T;
+            off[i] = ntot;
+            ntot += Ti;
+            for (int t = 0; t < Ti; ++t) {
+                std::memcpy(B.xq_perm + (size_t) (off[i] + t) * NE, reqs[i]->xq_perm + (size_t) t * NE, (size_t) NE);
+                std::memcpy(B.xs16 + (size_t) (off[i] + t) * (NE / 16), reqs[i]->xs16 + (size_t) t * (NE / 16),
+                            (size_t) (NE / 16) * sizeof(float));
+            }
+            const int nc = reqs[i]->n_cold;
+            int lm = 0;
+            for (int cg = 0; cg < nc; ++cg) {
+                const int cnt_cg = reqs[i]->cold_cnt[cg];
+                lm += cnt_cg;
+                if (B.n_cold < MAX_COLD_GROUPS) {
+                    const int g = B.n_cold++;
+                    B.cold_gkey[g] = reqs[i]->cold_gkey[cg];
+                    B.cold_cnt[g] = cnt_cg;
+                    for (int j = 0; j < GRP_MAX; ++j) {
+                        B.cold_tok[g][j] = off[i] + reqs[i]->cold_tok[cg][j];
+                        B.cold_wt[g][j] = reqs[i]->cold_wt[cg][j];
+                    }
+                }
+                if (adapt_cap > 0 && !cold_freq.empty()) {
+                    const int gk = reqs[i]->cold_gkey[cg];
+                    if (gk >= l_begin * NEXP && gk < l_end * NEXP) {
+                        const bool confirmed_use = (cnt_cg >= 2 || reqs[i]->cold_tok[cg][0] == 0);
+                        const uint32_t f = confirmed_use ? (cold_freq[gk] += (uint32_t) cnt_cg) : cold_freq[gk];
+                        if (confirmed_use && f >= env_min_f && h_lut[gk] < 0) pending_promo.push_back(gk);
+                    }
+                }
+            }
+            total_lookups += (long long) Ti * TOPK;
+            total_vram_hits += (long long) Ti * TOPK - lm;
+            g_dbg_miss += lm;
+        }
+        g_dbg_grp += B.n_cold;
+        B.T = ntot;
+        // Canonical expert order (see the single-session path): float addition is not associative and
+        // split_route assigns group slots with atomicAdd, so sort by gkey before accumulating.
+        for (int i = 1; i < B.n_cold; ++i) {
+            const int kg = B.cold_gkey[i], kc = B.cold_cnt[i];
+            int kt[GRP_MAX]; float kw[GRP_MAX];
+            for (int m = 0; m < GRP_MAX; ++m) { kt[m] = B.cold_tok[i][m]; kw[m] = B.cold_wt[i][m]; }
+            int j = i - 1;
+            while (j >= 0 && B.cold_gkey[j] > kg) {
+                B.cold_gkey[j + 1] = B.cold_gkey[j];
+                B.cold_cnt[j + 1] = B.cold_cnt[j];
+                for (int m = 0; m < GRP_MAX; ++m) { B.cold_tok[j + 1][m] = B.cold_tok[j][m]; B.cold_wt[j + 1][m] = B.cold_wt[j][m]; }
+                --j;
+            }
+            B.cold_gkey[j + 1] = kg;
+            B.cold_cnt[j + 1] = kc;
+            for (int m = 0; m < GRP_MAX; ++m) { B.cold_tok[j + 1][m] = kt[m]; B.cold_wt[j + 1][m] = kw[m]; }
+        }
+        if (B.n_cold > 0) {
+            const auto t_pool0 = std::chrono::steady_clock::now();
+            cpu_pool->run(reinterpret_cast<const ColdLayerReq*>(&B), host_pack, cold_big_out);
+            g_svc_pool_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pool0).count();
+            ++g_svc_calls;
+        }
+        for (int i = 0; i < n; ++i) {
+            if (reqs[i]->n_cold <= 0) continue;
+            const int Ti = reqs[i]->T;
+            for (int t = 0; t < Ti; ++t)
+                std::memcpy(outs[i] + (size_t) t * NE, cold_big_out + (size_t) (off[i] + t) * NE, (size_t) NE * sizeof(float));
+            _mm_sfence();
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            reqs[i]->cpu_done_seq = bases[i] + (uint32_t) (layers[i] - l_begin) + 1u;
+        }
     }
 
     void service_cold_layers(const uint8_t* host_pack, CpuMoePool* cpu_pool, uint32_t base_seq, int T, bool skip_compute = false, int start_l = -1) {
@@ -941,8 +1284,8 @@ struct StageGpu {
         for (int l = l_begin; l < l_end; ++l) {
             LayerW& w = L[l];
             if (w.qsa) continue;
-            const float* cs = conv_snaps.p + ((size_t) w.gdn_local * MAX_W + acc_idx) * (QKV * 3);
-            const float* ss = ssm_snaps.p + ((size_t) w.gdn_local * MAX_W + acc_idx) * (VH * ST * ST);
+            const float* cs = conv_snaps.p + ((size_t) w.gdn_local * snap_rows + acc_idx) * (QKV * 3);
+            const float* ss = ssm_snaps.p + ((size_t) w.gdn_local * snap_rows + acc_idx) * (VH * ST * ST);
             CHECK(cudaMemcpyAsync(conv[l].p, cs, (size_t) QKV * 3 * 4, cudaMemcpyDeviceToDevice, stream));
             CHECK(cudaMemcpyAsync(ssm[l].p, ss, (size_t) VH * ST * ST * 4, cudaMemcpyDeviceToDevice, stream));
         }
@@ -954,6 +1297,39 @@ struct StageGpu {
             qsa_restore_snap_kernel<<<n_qsa, 128, 0, stream>>>(
                 idx_tail.p, idx_dead.p, idx_pooled.p,
                 idx_tail_snaps.p, idx_dead_snaps.p, idx_pool_snaps.p, acc_idx, acc_pos);
+        }
+    }
+
+    // Tree verify (README 11): a tree window writes node `k` at slot `base + k`, but the context the accepted
+    // path forms is `base + path_position`. Compact the accepted cells so the KV ring stays contiguous for
+    // every later query; a cell whose slot already equals its path position is skipped, so a pure chain
+    // window copies nothing. (Below the QSA pooled-index threshold the pooled index is unused, so only the
+    // VRAM cells need remapping: `hk_*` is consulted solely past KV_VRAM_RING.)
+    void tree_kv_remap(const int* path, int np, int base) {
+        if (np <= 1) return;
+        CHECK(cudaSetDevice(dev));
+        for (int l = l_begin; l < l_end; ++l) {
+            LayerW& w = L[l];
+            if (!w.qsa) continue;
+            const int ql = w.qsa_local;
+            signed char* bq = vk_q + (size_t) ql * KV_VRAM_RING * KVD;
+            signed char* bv = vv_q + (size_t) ql * KV_VRAM_RING * KVD;
+            unsigned short* bk = vk_s + (size_t) ql * KV_VRAM_RING * KV_SC_PER_CELL;
+            unsigned short* bvs = vv_s + (size_t) ql * KV_VRAM_RING * KV_SC_PER_CELL;
+            for (int k = 0; k < np; ++k) {
+                if (path[k] == k) continue;
+                const size_t s = (size_t) ((base + path[k]) % KV_VRAM_RING);
+                const size_t d = (size_t) ((base + k) % KV_VRAM_RING);
+                if (s == d) continue;
+                CHECK(cudaMemcpyAsync(bq + d * KVD, bq + s * KVD,
+                                      (size_t) KVD, cudaMemcpyDeviceToDevice, stream));
+                CHECK(cudaMemcpyAsync(bv + d * KVD, bv + s * KVD,
+                                      (size_t) KVD, cudaMemcpyDeviceToDevice, stream));
+                CHECK(cudaMemcpyAsync(bk + d * KV_SC_PER_CELL, bk + s * KV_SC_PER_CELL,
+                                      (size_t) KV_SC_PER_CELL * 2, cudaMemcpyDeviceToDevice, stream));
+                CHECK(cudaMemcpyAsync(bvs + d * KV_SC_PER_CELL, bvs + s * KV_SC_PER_CELL,
+                                      (size_t) KV_SC_PER_CELL * 2, cudaMemcpyDeviceToDevice, stream));
+            }
         }
     }
 
@@ -1028,6 +1404,28 @@ struct StageGpu {
         }
         if (adapt_cap <= 0) return;
     }
+    // DFlash2 capture self-check. MUST be called from a point where this stage's stream is already idle:
+    // a sync inside the forward deadlocks, because the layer kernels are waiting on the host cold handshake.
+    void dflash_dump(int pos) {
+        if (dflash_feat == nullptr) {
+            std::fprintf(stderr, "[DFLASH-CAP] dev=%d no capture buffer%c", dev, (char) 10);
+            return;
+        }
+        CHECK(cudaSetDevice(dev));
+        static std::vector<float> fbuf;
+        fbuf.assign((size_t) NE, 0.f);
+        for (int s = 0; s < 5; ++s) {
+            const int layer = 5 + 10 * s;
+            if (layer < l_begin || layer >= l_end) continue;
+            const size_t fo = (size_t) (((pos % dflash_ring) * 5) + s) * NE;
+            CHECK(cudaMemcpy(fbuf.data(), dflash_feat + fo, (size_t) NE * 4, cudaMemcpyDeviceToHost));
+            double fsum = 0.0;
+            for (int d = 0; d < NE; ++d) fsum += fbuf[d];
+            std::fprintf(stderr, "[DFLASH-CAP] dev=%d layer=%d pos=%d feat_sum=%.6f f[0]=%.6f%c",
+                         dev, layer, pos, fsum, (double) fbuf[0], (char) 10);
+        }
+    }
+
     void reset_state() {
         CHECK(cudaSetDevice(dev));
         for (int l = l_begin; l < l_end; ++l) {

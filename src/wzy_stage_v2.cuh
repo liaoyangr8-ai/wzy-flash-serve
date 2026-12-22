@@ -561,6 +561,11 @@ struct StageGpu {
     int ah_vh = VH;                             // local GDN value heads
     int ah_qkv = QKV;                           // local GDN qkv rows (= 2*GQ + ah_vh*ST)
     int ah_gv = GV;                             // local GDN v width (= ah_vh*ST)
+    unsigned int* d_tp_seq = nullptr;           // T2+graph: device-side lockstep sequence base (window epoch)
+    // ---- WZY_ADAPT_LFU: frequency-based adapt-ring eviction (device routing counters) ----
+    bool lfu_on = false;
+    uint32_t* d_use = nullptr;                  // [48*NEXP] device routing counts for this window
+    std::vector<uint32_t> h_use, h_use_new;     // host mirrors (decayed usage / this window)
     Dev tp_attn_part;                           // local attention partial output (MAX_BATCH x NE)
     const float* tp_peer_attn = nullptr;        // peer card's tp_attn_part as seen from this device
     unsigned int* d_tp_ar_done = nullptr;       // per-layer "peer finished reading my comb" seq (48 entries)
@@ -839,8 +844,11 @@ struct StageGpu {
         static const int graph_maxw = std::getenv("WZY_GRAPH_MAXW") ? std::atoi(std::getenv("WZY_GRAPH_MAXW")) : 4;
         // Batch engine: no `toks` (the host gathers the embedding), so the captured graph carries the
         // pinned H2D copy of `h_emb` instead of an on-device embedding gather. Both are replay-safe.
+        // The graph is only valid for windows that GATHER the embedding from d_toks (toks != nullptr): a
+        // warmup/prefill pass that copies h_emb instead would otherwise capture under the same key and be
+        // replayed for decode.
         const bool graph_shape = graph_on && use_cpu_pool && T <= graph_maxw && h_pos_rows == nullptr
-                                 && (toks == nullptr || h_toks_g != nullptr);
+                                 && toks != nullptr && h_toks_g != nullptr;
         unsigned long long gk = 0;
         bool capturing = false, shape_dead = false;
         if (graph_shape) {
@@ -980,7 +988,7 @@ struct StageGpu {
                 cold_seq = seq_base0;
                 record_forward(h_pos, h_emb, h_ple, T, run_head, save_snaps, host_pack, cpu_pool,
                                want_top16, snap_offset, inline_service, peer_s0, peer_base, peer_l0,
-                               self_l, toks);
+                               self_l, toks, h_pos_rows, h_win_mask, h_par);
                 return;
             }
         }
@@ -1079,10 +1087,9 @@ struct StageGpu {
                     // T2: partial attention output -> NVLink all-reduce into block.p (both cards hold half
                     // the value heads; block.p must be the FULL attention output for the FFN half).
                     dense_q8(w.wout, on.p, tp_attn_part.p, NE, lgv, T);
-                    const unsigned int aseq = c.tp_base + (unsigned int) (l - l_begin) + 1u;
-                    tp_signal_kernel<<<1, 1, 0, stream>>>(d_tp_flag + 48 + l, aseq);
+                    tp_signal_kernel<<<1, 1, 0, stream>>>(d_tp_flag + 48 + l, d_tp_seq, l - l_begin);
                     tp_ar_wait_kernel<<<(T * NE + 255) / 256, 256, 0, stream>>>(
-                        block.p, tp_attn_part.p, tp_peer_attn, tp_peer_flag + 48 + l, aseq, T * NE);
+                        block.p, tp_attn_part.p, tp_peer_attn, tp_peer_flag + 48 + l, d_tp_seq, l - l_begin, T * NE);
                 } else {
                     dense_q8(w.wout, on.p, block.p, NE, lgv, T);
                 }
@@ -1165,8 +1172,7 @@ struct StageGpu {
             // TP2: before this layer's combine overwrites `comb.p`, make sure the peer card has finished
             // reading it (its all-reduce for layer l-1 reads our comb.p over NVLink).
             if (c.tp_ar && l > l_begin && tp_peer_ar_done != nullptr) {
-                tp_ar_done_wait_kernel<<<1, 1, 0, stream>>>(tp_peer_ar_done + l - 1,
-                                                           c.tp_base + (unsigned int) (l - 1 - l_begin) + 1u);
+                tp_ar_done_wait_kernel<<<1, 1, 0, stream>>>(tp_peer_ar_done + l - 1, d_tp_seq, l - 1 - l_begin);
             }
             // FFN half: fold Attention's gr_write straight into FFN's gr_read!
             // Note: `inject` holds Attention's inject; save to `ple_q` (unused scratch) or write before overwriting `inject`
@@ -1188,7 +1194,7 @@ struct StageGpu {
                     grp_slot, grp_cnt, grp_e, d_ngroups, eq16, es16, d_cold_req + l,
                     d_epoch, l - l_begin, static_cap, d_adapt_ref, mkey + l,
                     tp_eid_lo, tp_eid_hi, tp_zip_slot,
-                    tp_owner_mode ? d_tp_owner : nullptr, tp_card);
+                    tp_owner_mode ? d_tp_owner : nullptr, tp_card, d_use);
 
                 launch_gemm_q8p(w.sh_gate.p, w.sh_gate.s, eq32, es32, sff.p, NFF, NE, T, stream);
                 launch_gemm_q8p(w.sh_up.p, w.sh_up.s, eq32, es32, sup.p, NFF, NE, T, stream);
@@ -1239,11 +1245,10 @@ struct StageGpu {
             if (c.tp_ar) {
                 // TP2 lockstep: publish this card's partial (after a system fence), then read the peer's and
                 // write the all-reduced output. peer_flag/peer_comb are the peer card's buffers over NVLink.
-                const unsigned int tseq = c.tp_base + (unsigned int) (l - l_begin) + 1u;
-                tp_signal_kernel<<<1, 1, 0, stream>>>(d_tp_flag + l, tseq);
+                tp_signal_kernel<<<1, 1, 0, stream>>>(d_tp_flag + l, d_tp_seq, l - l_begin);
                 tp_ar_wait_kernel<<<(T * NE + 255) / 256, 256, 0, stream>>>(
-                    tp_comb_out.p, comb.p, tp_peer_comb, tp_peer_flag + l, tseq, T * NE);
-                tp_signal_kernel<<<1, 1, 0, stream>>>(d_tp_ar_done + l, tseq);   // peer may reuse its comb now
+                    tp_comb_out.p, comb.p, tp_peer_comb, tp_peer_flag + l, d_tp_seq, l - l_begin, T * NE);
+                tp_signal_kernel<<<1, 1, 0, stream>>>(d_tp_ar_done + l, d_tp_seq, l - l_begin);   // peer may reuse its comb now
             }
             static const bool tp_dump = std::getenv("WZY_TP_DUMP") != nullptr;
             if (tp_dump && d_tp_dbg != nullptr) {
@@ -1342,6 +1347,10 @@ struct StageGpu {
             seq_base += step;
             cold_seq = seq_base;   // the base the engine reads for the NEXT window
         }
+        // WZY_TP (T2 + CUDA graph): advance the device-side lockstep sequence base for the NEXT window.  Captured
+        // inside the graph, so a replay re-arms itself without any host write.
+        if (c.tp_ar && d_tp_seq != nullptr)
+            tp_bump_seq_kernel<<<1, 1, 0, stream>>>(d_tp_seq, (unsigned int) (l_end - l_begin));
 
         if (pending_bo) {
             gr_write_multi<<<dim3(80, T), 256, 0, stream>>>(R.p, pending_bo, pending_inj, NE, HC);
@@ -1961,19 +1970,49 @@ struct StageGpu {
                           });
                 if ((int) pending_promo.size() > max_q) pending_promo.resize(max_q);
             }
+            // WZY_ADAPT_LFU: refresh the decayed usage map from this window's device counters.  The routing
+            // kernel counted every in-range selection per (layer, expert); a leaky integrator (tau ~ 32
+            // windows) keeps the ranking recent instead of letting ancient hits dominate forever.
+            if (lfu_on && d_use != nullptr && (int) h_use.size() == 48 * NEXP) {
+                const size_t nb = (size_t) 48 * NEXP * 4;
+                CHECK(cudaMemcpyAsync(h_use_new.data(), d_use, nb, cudaMemcpyDeviceToHost, stream));
+                CHECK(cudaMemsetAsync(d_use, 0, nb, stream));
+                CHECK(cudaStreamSynchronize(stream));
+                for (int g = 0; g < 48 * NEXP; ++g) {
+                    const uint32_t old = h_use[g];
+                    h_use[g] = old - (old >> 5) + h_use_new[g];
+                }
+            }
             for (int gkey : pending_promo) {
                 if (promoted >= max_promo) break;
                 if (gkey < l_begin * NEXP || gkey >= l_end * NEXP || h_lut[gkey] >= 0) continue;
-                int scans = 0;
-                while (h_adapt_ref != nullptr && scans < max_scans) {
-                    const int cand = ring_head % adapt_cap;
-                    if (h_adapt_ref[cand] == 0) break;
-                    h_adapt_ref[cand] = 0;
-                    ++ring_head;
-                    ++scans;
+                int r = -1;
+                if (lfu_on && (int) h_use.size() == 48 * NEXP) {
+                    // LFU admission + eviction: victim = coldest resident adapt slot; the newcomer must be
+                    // measurably hotter than that victim (hysteresis avoids thrashing the ring).
+                    int victim = -1;
+                    uint32_t vmin = 0xFFFFFFFFu;
+                    for (int k = 0; k < adapt_cap; ++k) {
+                        const int own = ring_owner[k];
+                        if (own < 0) { victim = k; vmin = 0; break; }
+                        const uint32_t u = h_use[own];
+                        if (u < vmin) { vmin = u; victim = k; }
+                    }
+                    if (victim < 0) continue;
+                    if (ring_owner[victim] >= 0 && h_use[gkey] <= vmin) continue;
+                    r = victim;
+                } else {
+                    int scans = 0;
+                    while (h_adapt_ref != nullptr && scans < max_scans) {
+                        const int cand = ring_head % adapt_cap;
+                        if (h_adapt_ref[cand] == 0) break;
+                        h_adapt_ref[cand] = 0;
+                        ++ring_head;
+                        ++scans;
+                    }
+                    if (scans == max_scans && cold_freq[gkey] < 24u) continue;
+                    r = (ring_head++) % adapt_cap;
                 }
-                if (scans == max_scans && cold_freq[gkey] < 24u) continue;
-                const int r = (ring_head++) % adapt_cap;
                 const int vslot = static_cap + r;
                 const int old_k = ring_owner[r];
                 if (old_k >= 0) {

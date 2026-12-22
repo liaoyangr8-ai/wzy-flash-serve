@@ -505,6 +505,10 @@ static void init_stage_weights_and_state(StageGpu& s, int dev, int lb, int le, i
     CHECK(cudaMalloc(&s.d_tp_ar_done, 48 * 4));
     CHECK(cudaMemset(s.d_tp_ar_done, 0, 48 * 4));
     if (s.tp_attn_split) s.tp_attn_part = alloc0((size_t) MAX_BATCH * NE);
+    // WZY_GRAPH_STAGE0: the captured d_toks H2D copy reads a pinned host buffer (64 ints).  The
+    // single-stream engine never allocated it, which is why the graph path was dead code here.
+    if (std::getenv("WZY_GRAPH_STAGE0") != nullptr && std::atoi(std::getenv("WZY_GRAPH_STAGE0")) != 0)
+        CHECK(cudaHostAlloc((void**) &s.h_toks_g, 64 * 4, cudaHostAllocMapped | cudaHostAllocPortable));
     CHECK(cudaMalloc(&s.d_tp_dbg, 48 * 4));        // WZY_TP_DUMP: per-layer checksum of the MoE output
     CHECK(cudaMemset(s.d_tp_dbg, 0, 48 * 4));
     s.ffact = alloc0((size_t) MAX_BATCH * TOPK * NFF);
@@ -766,6 +770,10 @@ int main() {
             st.ah_qkv = 2 * GQ + st.ah_vh * ST;
             st.ah_gv = st.ah_vh * ST;
         }
+        // NOTE: CUDA graph capture inside TP2 hangs on the capture (verified 2026-12-22, e16: [GRAPHTP]
+        // begin-capture for the T=3 window then no end-capture, host stuck); the device-side lockstep
+        // sequence (d_tp_seq + tp_bump_seq_kernel) is in place so a future fix only needs the capture
+        // itself.  PP2 production also runs with the graph off, so TP2 leaves it off too.
         init_stage_weights_and_state(stages[0], 0, 0, tp_boot ? 48 : split_layer, ctx_max, g, h_cos, h_sin);
         init_stage_weights_and_state(stages[1], 1, tp_boot ? 0 : split_layer, 48, ctx_max, g, h_cos, h_sin);
         if (tp_boot)
@@ -790,6 +798,34 @@ int main() {
             }
             std::fprintf(stderr, "[wzy-tp] w_fp16/x_fp16 freed on both cards (TP2 never uses T > MAX_W)%c", (char) 10);
             CHECK(cudaSetDevice(stages[0].dev));
+        }
+        // WZY_TP (T2): device-side lockstep sequence base (the AR kernels read it at run time so a captured
+        // CUDA graph has no baked sequence numbers) + CUDA graph default ON for TP2.
+        if (tp_boot && nstages == 2) {
+            for (int si = 0; si < nstages; ++si) {
+                StageGpu& st = stages[si];
+                CHECK(cudaSetDevice(st.dev));
+                if (st.d_tp_seq == nullptr) {
+                    CHECK(cudaMalloc(&st.d_tp_seq, 4));
+                    CHECK(cudaMemset(st.d_tp_seq, 0, 4));
+                }
+            }
+            CHECK(cudaSetDevice(stages[0].dev));
+        }
+        // WZY_ADAPT_LFU=1: frequency-based adapt-ring eviction (device routing counters per (layer, expert)).
+        // Opt-in so the default (PP2, no env) path keeps its exact VRAM budget and token stream.
+        if (std::getenv("WZY_ADAPT_LFU") != nullptr && std::atoi(std::getenv("WZY_ADAPT_LFU")) != 0) {
+            for (int si = 0; si < nstages; ++si) {
+                StageGpu& st = stages[si];
+                CHECK(cudaSetDevice(st.dev));
+                st.lfu_on = true;
+                if (st.d_use == nullptr) CHECK(cudaMalloc(&st.d_use, (size_t) 48 * NEXP * 4));
+                CHECK(cudaMemset(st.d_use, 0, (size_t) 48 * NEXP * 4));
+                st.h_use.assign((size_t) 48 * NEXP, 0u);
+                st.h_use_new.assign((size_t) 48 * NEXP, 0u);
+            }
+            CHECK(cudaSetDevice(stages[0].dev));
+            std::fprintf(stderr, "[wzy-tp] WZY_ADAPT_LFU on (frequency-based adapt-ring eviction)%c", (char) 10);
         }
     } else {
         init_stage_weights_and_state(stages[0], 0, 0, 48, ctx_max, g, h_cos, h_sin);

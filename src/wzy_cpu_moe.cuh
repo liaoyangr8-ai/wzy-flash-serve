@@ -69,7 +69,8 @@ __global__ void split_route_hit_cold_kernel(
     ColdLayerReq* __restrict__ req, const uint32_t* __restrict__ d_epoch, int lay_off,
     int static_cap = 0, uint8_t* __restrict__ d_adapt_ref = nullptr, int* __restrict__ d_ncold_out = nullptr,
     int eid_lo = 0, int eid_hi = NEXP, int zip_slot = -1,
-    const uint8_t* __restrict__ owner = nullptr, int card = 0) {
+    const uint8_t* __restrict__ owner = nullptr, int card = 0,
+    uint32_t* __restrict__ use_cnt = nullptr) {
     const uint32_t seq_id = (*d_epoch) + (uint32_t) lay_off + 1u;   // Stage A: epoch + layer offset
     const int eid = threadIdx.x; // 0..511
     const int total_k = T * TOPK;
@@ -114,9 +115,11 @@ __global__ void split_route_hit_cold_kernel(
         const int sl = d_lut[gkey];
         int buf_e[GRP_MAX];
         int c = 0;
+        int nsel = 0;   // WZY_ADAPT_LFU: how many of this window's T*TOPK selections hit this expert
         for (int e = 0; e < (owns ? total_k : 0); ++e) {
             if (sids[e] == eid) {
                 buf_e[c++] = e;
+                ++nsel;
                 if (c == GRP_MAX) {
                     if (sl >= 0) {
                         const int g = atomicAdd(d_ngroups, 1);
@@ -158,9 +161,9 @@ __global__ void split_route_hit_cold_kernel(
                 }
             }
         }
+        if (use_cnt != nullptr && owns && nsel > 0) use_cnt[gkey] += (uint32_t) nsel;
     }
     __syncthreads();
-
     const int ncold = min(s_ncold, MAX_COLD_GROUPS);
     if (ncold > 0) {
         // Copy & pre-permute eq16 [s0, s1, s2, s3] -> [s0, s2, s1, s3] per 64-byte block into UVA pinned `req->xq_perm`
@@ -239,7 +242,15 @@ __device__ __forceinline__ float tp_ld_sys_f32(const float* p) {
     asm volatile("ld.relaxed.sys.global.f32 %0, [%1];" : "=f"(v) : "l"(p) : "memory");
     return v;
 }
-__global__ void tp_ar_done_wait_kernel(const unsigned int* __restrict__ flag, unsigned int seq) {
+// WZY_TP (T2 + CUDA graph): the lockstep sequence base lives in DEVICE memory (`seq_dev`), read at run
+// time by the kernels below and advanced at the end of every window by `tp_bump_seq_kernel`.  That makes
+// the whole lockstep arm replay-safe: a captured graph carries no hard-coded sequence numbers.
+__global__ void tp_bump_seq_kernel(unsigned int* __restrict__ seq_dev, unsigned int step) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) *seq_dev += step;
+}
+__global__ void tp_ar_done_wait_kernel(const unsigned int* __restrict__ flag,
+                                        const unsigned int* __restrict__ seq_dev, int lay_off) {
+    const unsigned int seq = *seq_dev + (unsigned int) lay_off + 1u;
     while (tp_ld_sys_u32(flag) != seq) { }
 }
 
@@ -248,20 +259,26 @@ __global__ void tp_ar_done_wait_kernel(const unsigned int* __restrict__ flag, un
 // publishes the per-layer sequence number with a system-scope release, so the peer can order its read.
 // `tp_ar_wait_kernel` spins on the peer's flag (peer device memory over NVLink), then writes
 // out = local + peer.  out is a separate buffer (never in-place: the peer reads `local` concurrently).
-__global__ void tp_signal_kernel(unsigned int* flag, unsigned int seq) {
+__global__ void tp_signal_kernel(unsigned int* flag, const unsigned int* __restrict__ seq_dev, int lay_off) {
+    const unsigned int seq = *seq_dev + (unsigned int) lay_off + 1u;
     asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(flag), "r"(seq) : "memory");
 }
 
 __global__ void tp_ar_wait_kernel(float* __restrict__ out, const float* __restrict__ local,
                                   const float* __restrict__ peer,
-                                  const unsigned int* __restrict__ peer_flag, unsigned int seq, int n) {
+                                  const unsigned int* __restrict__ peer_flag,
+                                  const unsigned int* __restrict__ seq_dev, int lay_off, int n) {
     if (threadIdx.x == 0) {
+        const unsigned int seq = *seq_dev + (unsigned int) lay_off + 1u;
         while (tp_ld_sys_u32(peer_flag) != seq) { }
     }
     __syncthreads();
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = local[i] + tp_ld_sys_f32(peer + i);
 }
+
+// WZY_ADAPT_LFU: per-(layer, expert) routing counter, bumped by the routing kernel (one writer per gkey:
+// thread `eid` owns expert `eid`), read back by the host each window to pick eviction victims.
 
 // WZY_TP_DUMP diagnostic: deterministic per-layer checksum of the MoE output (single thread, double sum).
 __global__ void tp_dbg_sum_kernel(const float* __restrict__ x, int n, float* __restrict__ out) {
